@@ -1,0 +1,16 @@
+[package]
+name = "xwq"
+version = "0.0.0"
+edition = "2024"
+repository ="https://github.com/kognitara/xwq"
+license = "AGPL-3.0-or-later"
+readme= "README.md"
+
+[dependencies]
+arboard = { version = "3.6.1", features = ["wayland-data-control"] }
+blake3 = "1.8.5"
+clap = { version = "4.6.4", features = ["derive"] }
+crossterm = "0.29.0"
+regex = "1.13.1"
+similar = "3.1.1"
+syntect = "5.3.0"
