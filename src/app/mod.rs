@@ -1263,7 +1263,7 @@ impl App {
                                 self.go_to_workspace((digit - 1) as usize);
                             }
                         }
-                        KeyCode::Esc => {
+                        KeyCode::Char('q') => {
                             self.cleanup_temp_files();
                             break;
                         }

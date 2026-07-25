@@ -76,3 +76,7 @@ xwq ~/.config/dwx/config.toml
 | `q` | quit pager |
 | `scroll down` | scroll down |
 | `scroll up` | scroll up |
+| `y` | yank file content |
+| `>` | ajust ration +0.05 |
+| `<` | ajust ration -0.05 |
+| `F2` | change filename |
