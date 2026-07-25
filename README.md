@@ -51,3 +51,28 @@ xwq ~/.config/dwx/config.toml
 ## Keybindings
 
 `xwq` relies on intuitive, muscle-memory friendly bindings:
+
+| Key | Action |
+| --- | --- |
+| `ctrl r` | change scroll direction |
+| `d` | diff mode |
+| `Down` | Go down |
+| `j` | Go down |
+| `k` | Go up |
+| `Up` | Go up |
+| `Tab` | next file |
+| `Ctrl w Tab` | change split |
+| `Ctrl w q` | close split |
+| `Shift Tab` | previous file |
+| `Left` | focus on the current left file |
+| `Right` | focus on the current right file |
+| `tab` | change focus |
+| `ctrl w` | split management |
+| `v` | vertical split |
+| `h` | horizontal split |
+| `/` | find occurences |
+| `Enter` | Submit  |
+| `Esc` | Escape mode |
+| `q` | quit pager |
+| `scroll down` | scroll down |
+| `scroll up` | scroll up |
