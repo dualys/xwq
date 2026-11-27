@@ -20,9 +20,9 @@ fn directory_grid_paginates_distinct_files_and_reports_skips() {
     let mut app = App::default();
     app.add_workspaces();
     app.open_directory(&directory).unwrap();
-    assert_eq!(app.directory_files.as_ref().unwrap().len(), 5);
+    assert_eq!(app.workspaces[0].directory_files.as_ref().unwrap().len(), 5);
     assert_eq!(app.buffers.len(), 5);
-    assert_eq!(app.skipped_files, 1);
+    assert_eq!(app.workspaces[0].skipped_files, 1);
     let mut views = Vec::new();
     App::collect_views(&app.workspaces[0].root, &mut views);
     let names: Vec<_> = views
@@ -41,9 +41,9 @@ fn directory_grid_paginates_distinct_files_and_reports_skips() {
     );
     assert!(views[1..].iter().all(|view| view.tabs.is_empty()));
     app.change_directory_page(true);
-    assert_eq!(app.directory_page, 1);
+    assert_eq!(app.workspaces[0].directory_page, 1);
     app.change_directory_page(false);
-    assert_eq!(app.directory_page, 0);
+    assert_eq!(app.workspaces[0].directory_page, 0);
 
     for name in [
         "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", ".hidden", "binary",
@@ -66,7 +66,7 @@ fn empty_directory_still_has_four_panels() {
     assert_eq!(views.len(), 4);
     assert!(views.iter().all(|view| view.tabs.is_empty()));
     app.change_directory_page(true);
-    assert_eq!(app.directory_page, 0);
+    assert_eq!(app.workspaces[0].directory_page, 0);
     fs::remove_dir(directory).unwrap();
 }
 
@@ -147,7 +147,7 @@ fn sample_grid() -> App {
             .unwrap(),
         );
     }
-    app.directory_files = Some(files);
+    app.workspaces[0].directory_files = Some(files);
     app.update_directory_grid();
     app
 }
@@ -255,6 +255,11 @@ fn tree_sitter_highlights_supported_languages_and_preserves_utf8() {
         ("test.c", "int main() { return 42; }"),
         ("test.cpp", "class Hello { public: int value; };"),
         ("test.sh", "echo \"salut\""),
+        ("test.d", "module test;\nvoid main() { int value = 42; }"),
+        ("Makefile", "CC = gcc\nall:\n\t$(CC) main.c"),
+        ("makefile", "all:\n\techo hello"),
+        ("GNUmakefile", "all:\n\techo hello"),
+        ("rules.mk", "CC = gcc\nall:\n\t$(CC) main.c"),
         ("test.js", "function hello() { return \"salut\"; }"),
         ("test.jsx", "const element = <div>hello</div>;"),
         (
@@ -357,4 +362,300 @@ fn reload_updates_cached_highlights_and_invalidates_search_selection() {
     );
     assert!(app.active_search_mut().unwrap().selection.is_none());
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn directory_search_finds_across_pages_and_preserves_existing_panes() {
+    let mut app = sample_grid();
+    let fifth = app
+        .add_buffer(
+            "Éclair.txt".into(),
+            None,
+            "hello".into(),
+            SystemTime::UNIX_EPOCH,
+        )
+        .unwrap();
+    app.workspaces[0]
+        .directory_files
+        .as_mut()
+        .unwrap()
+        .push(fifth);
+    app.update_directory_grid();
+    assert_eq!(app.matching_directory_files("ÉCL"), [4]);
+    assert!(app.matching_directory_files("missing").is_empty());
+    app.active_search_mut().unwrap().query = "remember".into();
+    app.rotate_grid(true);
+    app.open_directory_match(0);
+    assert_eq!(app.active_search_mut().unwrap().query, "remember");
+    app.open_directory_match(4);
+    assert_eq!(app.workspaces[0].directory_page, 1);
+    let view = App::find_active_view(&app.workspaces[0].root).unwrap();
+    assert_eq!(
+        app.buffers[view.get_active_tab_hash().unwrap()].original_name,
+        "Éclair.txt"
+    );
+    app.open_directory_match(0);
+    app.close_active_view();
+    let mut before = Vec::new();
+    App::collect_views(&app.workspaces[0].root, &mut before);
+    let count = before.len();
+    app.open_directory_match(0);
+    let mut after = Vec::new();
+    App::collect_views(&app.workspaces[0].root, &mut after);
+    assert_eq!(after.len(), count);
+    let view = App::find_active_view(&app.workspaces[0].root).unwrap();
+    assert_eq!(
+        app.buffers[view.get_active_tab_hash().unwrap()].original_name,
+        "alpha"
+    );
+}
+
+#[test]
+fn line_numbers_follow_scrolling_and_diff_alignment() {
+    let mut app = App::default();
+    app.add_workspaces();
+    let lines = (1..=12)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.add_buffer("lines".into(), None, lines, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    App::find_active_view_mut(&mut app.workspaces[0].root)
+        .unwrap()
+        .scroll_offset = 10;
+    app.show_line_numbers = true;
+    let mut output = Vec::new();
+    app.draw_workspace(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 4,
+        },
+        &mut output,
+    )
+    .unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("11 "));
+    assert!(text.contains("12 "));
+
+    let mut app = App::default();
+    app.add_workspaces();
+    app.add_buffer(
+        "left".into(),
+        None,
+        "first\nold\nlast".into(),
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    app.add_buffer(
+        "right".into(),
+        None,
+        "first\nnew\nlast".into(),
+        SystemTime::UNIX_EPOCH,
+    )
+    .unwrap();
+    app.previous_tab_action();
+    app.split_active_view(SplitDirection::Vertical);
+    app.cycle_focus();
+    app.next_tab_action();
+    app.workspaces[0].is_diff_mode = true;
+    app.show_line_numbers = true;
+    let mut views = Vec::new();
+    App::collect_views(&app.workspaces[0].root, &mut views);
+    let strip = Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap();
+    for (view, expected) in [(views[0], "old"), (views[1], "new")] {
+        let mut output = Vec::new();
+        app.draw_node(
+            &SplitNode::Leaf(view.clone()),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 40,
+                height: 8,
+            },
+            &mut output,
+        )
+        .unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        let text = strip.replace_all(&rendered, "");
+        assert!(text.contains("1 first"), "{text}");
+        assert!(text.contains(&format!("2 {expected}")), "{text}");
+        assert!(text.contains("3 last"), "{text}");
+    }
+}
+
+#[test]
+fn file_search_popup_shows_results_and_empty_state() {
+    let mut app = sample_grid();
+    app.file_search = Some(FileSearch {
+        query: "BR".into(),
+        selected: 0,
+    });
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 60,
+        height: 8,
+    };
+    let mut output = Vec::new();
+    app.draw_file_search(area, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("Find file: BR"));
+    assert!(text.contains("> bravo"));
+    assert!(!text.contains("alpha"));
+    app.file_search.as_mut().unwrap().query = "unknown".into();
+    let mut output = Vec::new();
+    app.draw_file_search(area, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("No matching files")
+    );
+}
+
+#[test]
+fn directory_workspaces_preserve_grids_and_failed_open_keeps_current_space() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "xwq-spaces-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&root).unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        fs::write(first.join(name), "one\ntwo\n").unwrap();
+    }
+    fs::write(second.join("other.txt"), "another\n").unwrap();
+    let mut app = App::default();
+    app.add_workspaces();
+    app.open_directory(&first).unwrap();
+    app.change_directory_page(true);
+    let view = App::find_active_view_mut(&mut app.workspaces[0].root).unwrap();
+    view.scroll_offset = 1;
+    view.current_search_mut().unwrap().query = "two".into();
+    app.workspaces[0].is_diff_mode = true;
+
+    app.open_new_directory("../second").unwrap();
+    assert_eq!(app.workspaces.len(), 2);
+    assert_eq!(app.active_workspace, 1);
+    assert_eq!(app.workspaces[1].directory_page, 0);
+    assert!(!app.workspaces[1].is_diff_mode);
+    assert_eq!(app.matching_directory_files("other"), [0]);
+    assert!(app.open_new_directory("../missing").is_err());
+    assert_eq!(app.active_workspace, 1);
+    assert_eq!(app.workspaces.len(), 2);
+    assert_eq!(app.matching_directory_files("other"), [0]);
+
+    app.previous_workspace();
+    assert_eq!(app.active_workspace, 0);
+    assert_eq!(app.workspaces[0].directory_page, 1);
+    assert!(app.workspaces[0].is_diff_mode);
+    let view = App::find_active_view(&app.workspaces[0].root).unwrap();
+    assert_eq!(view.scroll_offset, 1);
+    assert_eq!(view.current_search().unwrap().query, "two");
+    assert_eq!(
+        app.buffers[view.get_active_tab_hash().unwrap()].original_name,
+        "e.txt"
+    );
+    let count = app.buffers.len();
+    app.open_new_directory(".").unwrap();
+    assert_eq!(app.buffers.len(), count);
+    assert_eq!(app.workspaces.len(), 3);
+    assert_eq!(app.matching_directory_files("e.txt"), [4]);
+
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        fs::remove_file(first.join(name)).unwrap();
+    }
+    fs::remove_file(second.join("other.txt")).unwrap();
+    fs::remove_dir(first).unwrap();
+    fs::remove_dir(second).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn d_and_make_highlighting_covers_syntax_and_utf8() {
+    let lines = ["module demo;", "// café", "int main() { return 42; }"].map(str::to_string);
+    let spans = highlight::parse(Some(Path::new("demo.d")), &lines)
+        .unwrap()
+        .unwrap();
+    let color_at = |row: usize, token: &str| {
+        let start = lines[row].find(token).unwrap();
+        spans[row]
+            .iter()
+            .find(|span| span.range.contains(&start))
+            .unwrap()
+            .color
+    };
+    assert_eq!(
+        color_at(0, "module"),
+        Color::Rgb {
+            r: 197,
+            g: 134,
+            b: 192
+        }
+    );
+    assert_eq!(
+        color_at(1, "café"),
+        Color::Rgb {
+            r: 106,
+            g: 153,
+            b: 85
+        }
+    );
+    assert_eq!(
+        color_at(2, "main"),
+        Color::Rgb {
+            r: 220,
+            g: 220,
+            b: 170
+        }
+    );
+    assert_eq!(
+        color_at(2, "42"),
+        Color::Rgb {
+            r: 181,
+            g: 206,
+            b: 168
+        }
+    );
+
+    let make = [
+        "# build",
+        "CC = gcc",
+        "ifeq ($(CC),gcc)",
+        "all:",
+        "\t$(CC) main.c",
+        "endif",
+    ]
+    .map(str::to_string);
+    let spans = highlight::parse(Some(Path::new("Makefile")), &make)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spans[0][0].color,
+        Color::Rgb {
+            r: 106,
+            g: 153,
+            b: 85
+        }
+    );
+    assert!(spans[1].iter().any(|span| span.color
+        != Color::Rgb {
+            r: 212,
+            g: 212,
+            b: 212
+        }));
+    assert_eq!(
+        spans[2][0].color,
+        Color::Rgb {
+            r: 197,
+            g: 134,
+            b: 192
+        }
+    );
 }

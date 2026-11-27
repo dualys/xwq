@@ -6,9 +6,10 @@
 text files and piped output with syntax highlighting, regular-expression search
 and configurable split panes. A directory can be opened as a paged 2 × 2 grid.
 
-Rust, Python, C, C++, Bash/Shell, JavaScript and TypeScript files use
+Rust, D, Python, C, C++, Bash/Shell, JavaScript, TypeScript and Makefiles use
 Tree-sitter with a VS Code Dark+-inspired palette. This includes JSX and TSX;
-`.h` files are treated as C. Other file types retain the existing Nord
+`.h` files are treated as C. Makefile names include `Makefile`, `makefile`,
+`GNUmakefile`, `.mk` and `.mak` files. Other file types retain the existing Nord
 highlighting. Tree-sitter highlighting is computed when files are loaded or
 reloaded, and stored in memory.
 
@@ -61,15 +62,38 @@ opens; it is not a live stream.
 
 `xwq DIRECTORY` displays up to four files per page in a 2 × 2 grid, ordered by
 file name. `PageDown` and `PageUp` change pages. To move focus between panes,
-press `Ctrl+w`, then `Tab`, then `Esc` to return to normal navigation.
+press `Alt+w`, then `Tab`, then `Alt+w` or `Esc` to return to normal navigation.
 Changing pages restores the 2 × 2 layout and resets pane positions.
+
+Press `f` to search loaded file names from the whole directory, regardless of
+the current page. The search is a case-insensitive substring match: type a
+name, use `Up` / `Down` to choose a result, and press `Enter` to focus it.
+`Esc` cancels. Selecting a file on another page rebuilds the grid and resets
+pane positions and searches, just like changing pages. On the current page,
+existing panes are preserved; if the file is no longer visible in a pane, it is
+opened as a tab in the active pane.
 
 Only non-hidden regular files immediately inside the directory are included;
 subdirectories and symbolic links are not followed. Unreadable files, invalid
 UTF-8 and files containing NUL bytes are skipped, with a count in the status bar
 and details on standard error. A directory must be the only path argument and
-cannot be combined with non-empty piped input. All included files are loaded
-into memory, including those on later pages.
+cannot be combined with non-empty piped input at startup. All included files
+are loaded into memory, including those on later pages.
+
+### Directory workspaces
+
+Press `d`, type a directory path and press `Enter` to open it in a new
+workspace. `Esc` cancels. Absolute paths and `~/` paths are supported;
+relative paths are resolved from the current workspace's directory, or from
+the process working directory when it has no directory. An error leaves the
+prompt and current workspace open.
+
+Use `Alt+Left` / `Alt+Right` (or `Alt+,` / `Alt+.`) to move between workspaces;
+keys `1` to `9` also select the first nine directly. The top-right indicator
+shows the workspace and directory page. Each workspace keeps its own grid,
+active pane, page, scroll positions, searches and diff state while it is in the
+background. Zen and line-number settings are shared. Workspaces are kept in
+memory only and are not restored after quitting.
 
 ## Keys
 
@@ -81,14 +105,20 @@ into memory, including those on later pages.
 | `Tab` / `Right`, `Shift+Tab` / `Left` | Next / previous file tab in the active pane |
 | `/` | Enter a case-sensitive regular-expression search |
 | `n` / `N` | Next / previous occurrence, wrapping around |
-| `Ctrl+w` | Enter pane-management mode |
+| `f` | Find a file by name in the open directory |
+| `Alt+n` | Show / hide line numbers |
+| `d` | Open another directory in a new workspace |
+| `Alt+Left` / `Alt+Right` | Previous / next workspace |
+| `Alt+,` / `Alt+.` | Alternative previous / next workspace |
+| `1`–`9` | Select one of the first nine workspaces |
+| `Alt+w` | Enter or leave pane-management mode |
 | `Alt+r` / `Alt+Shift+r` | Rotate a 2 × 2 grid clockwise / counterclockwise |
 | `Alt+z` | Toggle zen mode |
 | `Alt+h` / `Alt+j` / `Alt+k` / `Alt+l` | In zen mode, focus the pane left / down / up / right |
 | `PageDown` / `PageUp` | Next / previous grid page, or workspace outside directory mode |
 | `>` / `<` | Increase / decrease the active split ratio |
 | `Ctrl+r` | Toggle rotated scroll directions for the active pane |
-| `d` | Toggle diff mode for the first two panes |
+| `Alt+d` | Toggle diff mode for the first two panes |
 | `y` | Copy the active file content to the clipboard, if available |
 | `F2` | Toggle file names / buffer identifiers in tabs |
 | `q` | Quit |
@@ -106,9 +136,15 @@ layout. Press `Alt+z` again to restore the layout and its pane states. Normal
 pane-management commands remain available, including explicitly closing a pane.
 Some terminals may reserve or intercept Alt shortcuts.
 
+Line numbers are hidden by default and apply to all panes. In diff mode,
+numbers refer to the original file on each side; alignment gaps are unnumbered.
+The status bar shows the current mode (`NORMAL`, `PANES`, `SEARCH`, `FILES`, or
+`DIRECTORY`) and indicates when zen or diff mode is active.
+
 ### Pane-management mode
 
-After `Ctrl+w`, the following commands remain active until `Esc` is pressed:
+After `Alt+w`, the following commands remain active until `Alt+w` or `Esc` is
+pressed. If search input is active, `Alt+w` leaves input while keeping the query.
 
 | Key | Action |
 | --- | --- |
@@ -116,7 +152,7 @@ After `Ctrl+w`, the following commands remain active until `Esc` is pressed:
 | `Tab` | Cycle pane focus |
 | `q` | Close the active pane |
 | `r` | Toggle split directions |
-| `Esc` | Return to normal mode |
+| `Alt+w` / `Esc` | Return to normal mode |
 
 ### Search
 

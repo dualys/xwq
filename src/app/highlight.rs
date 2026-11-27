@@ -7,6 +7,10 @@ const CAPTURES: &[&str] = &[
     "string",
     "escape",
     "keyword",
+    "conditional",
+    "repeat",
+    "include",
+    "exception",
     "function",
     "type",
     "constructor",
@@ -20,6 +24,20 @@ const CAPTURES: &[&str] = &[
     "tag",
 ];
 
+const D_HIGHLIGHTS: &str = r#"
+(comment) @comment
+(string_literal) @string
+(char_literal) @string
+[(int_literal) (float_literal)] @number
+[(true) (false) (null)] @constant
+(type) @type
+(function_declaration (identifier) @function)
+(class_declaration (identifier) @type)
+(struct_declaration (identifier) @type)
+[(module) (import) (class) (struct) (if) (else) (return) (while) (for)
+ (foreach) (auto) (immutable) (const) (public) (private) (static) (enum)] @keyword
+"#;
+
 #[derive(Debug)]
 pub struct Span {
     pub range: Range<usize>,
@@ -31,7 +49,7 @@ fn color(index: usize) -> Color {
         "comment" => (106, 153, 85),
         "string" => (206, 145, 120),
         "escape" => (215, 186, 125),
-        "keyword" => (197, 134, 192),
+        "keyword" | "conditional" | "repeat" | "include" | "exception" => (197, 134, 192),
         "function" => (220, 220, 170),
         "type" | "constructor" => (78, 201, 176),
         "number" | "constant" => (181, 206, 168),
@@ -43,11 +61,23 @@ fn color(index: usize) -> Color {
 }
 
 pub fn parse(path: Option<&Path>, lines: &[String]) -> Result<Option<Vec<Vec<Span>>>, String> {
-    let Some(extension) = path
-        .and_then(Path::extension)
-        .and_then(|extension| extension.to_str())
-    else {
+    let Some(path) = path else {
         return Ok(None);
+    };
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    let extension = if matches!(filename, "Makefile" | "makefile" | "GNUmakefile")
+        || matches!(extension, "mk" | "mak")
+    {
+        "make"
+    } else {
+        extension
     };
     let (language, query) = match extension {
         "rs" => (
@@ -73,6 +103,11 @@ pub fn parse(path: Option<&Path>, lines: &[String]) -> Result<Option<Vec<Vec<Spa
         "sh" | "bash" => (
             tree_sitter_bash::LANGUAGE.into(),
             tree_sitter_bash::HIGHLIGHT_QUERY.to_owned(),
+        ),
+        "d" => (tree_sitter_d::LANGUAGE.into(), D_HIGHLIGHTS.to_owned()),
+        "make" => (
+            tree_sitter_make::LANGUAGE.into(),
+            tree_sitter_make::HIGHLIGHTS_QUERY.to_owned(),
         ),
         "js" | "mjs" | "cjs" | "jsx" => (
             tree_sitter_javascript::LANGUAGE.into(),

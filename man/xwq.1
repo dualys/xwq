@@ -23,9 +23,10 @@ It provides syntax highlighting, regular-expression searching,
 file tabs and split panes.
 Input must not contain NUL bytes.
 .PP
-Rust, Python, C, C++, Bash/Shell, JavaScript and TypeScript files use
+Rust, D, Python, C, C++, Bash/Shell, JavaScript, TypeScript and Makefiles use
 Tree-sitter with a VS Code Dark+-inspired palette, including JSX and TSX.
-Files ending in .h are treated as C.
+Files ending in .h are treated as C. Makefile names include Makefile,
+makefile, GNUmakefile, and files ending in .mk or .mak.
 Other file types retain Nord highlighting.
 Tree-sitter highlighting is calculated on load and reload and stored in memory.
 .PP
@@ -51,8 +52,52 @@ Only non-hidden regular files directly inside the directory are included.
 Subdirectories and symbolic links are not followed.
 Unreadable files, invalid UTF-8 and files containing NUL bytes are skipped.
 The status bar shows the count and standard error contains the details.
-A directory cannot be combined with other paths or non-empty piped input.
+A directory cannot be combined with other paths or non-empty piped input
+at startup.
 All included files are loaded into memory, including files on later pages.
+.PP
+Press
+.B f
+to search the loaded file names across all pages.
+The search matches case-insensitive substrings.
+Use
+.B Up
+and
+.B Down
+to select a result,
+.B Enter
+to focus it, or
+.B Esc
+to cancel.
+Selecting a file on another page rebuilds the grid and resets pane positions
+and searches.
+On the current page, existing panes are preserved; a file not present in any
+pane is opened as a tab in the active pane.
+.SH DIRECTORY WORKSPACES
+Press
+.B d
+and enter a directory path to open a new workspace.
+Press
+.B Esc
+to cancel.
+Relative paths are resolved from the current workspace's directory or,
+when it has no directory, from the process working directory.
+Absolute paths and paths starting with ~/ are supported.
+An error leaves the prompt and current workspace open.
+.PP
+.BR Alt+Left " and " Alt+Right
+or
+.BR Alt+, " and " Alt+.
+move between workspaces; keys
+.B 1
+through
+.B 9
+select the first nine directly.
+Each workspace retains its grid, page, focus, scroll positions, searches and
+diff state.
+Zen and line-number settings are shared.
+Workspaces are kept only in memory and are not restored after quitting.
+The top-right indicator shows the workspace and directory page.
 .SH NORMAL MODE
 .TP
 .BR j " or " Down ", " k " or " Up
@@ -67,8 +112,27 @@ Enter a regular-expression search.
 .BR n " or " N
 Select the next or previous occurrence, wrapping around.
 .TP
-.B Ctrl+w
-Enter pane-management mode.
+.B f
+Search file names in the open directory.
+.TP
+.B Alt+n
+Show or hide line numbers in all panes.
+They are hidden by default.
+In diff mode, numbers refer to the original file on each side and alignment
+gaps are unnumbered.
+.TP
+.B d
+Open another directory in a new workspace.
+.TP
+.BR Alt+Left " or " Alt+Right ", " Alt+, " or " Alt+.
+Select the previous or next workspace.
+.TP
+.BR 1 " through " 9
+Select one of the first nine workspaces.
+.TP
+.B Alt+w
+Enter or leave pane-management mode.
+If search input is active, it leaves input while keeping the query.
 .TP
 .BR Alt+r " or " Alt+Shift+r
 Rotate the panes of an aligned two-by-two grid clockwise or counterclockwise.
@@ -107,7 +171,7 @@ and
 .B Shift+Right
 scroll vertically.
 .TP
-.B d
+.B Alt+d
 Toggle diff mode for the first two panes.
 If there is only one pane, enabling diff mode splits it and selects the
 next file tab in the new pane.
@@ -120,11 +184,16 @@ Toggle file names and buffer identifiers in tabs.
 .TP
 .B q
 Quit.
+.PP
+The status bar indicates the current mode (NORMAL, PANES, SEARCH, FILES or
+DIRECTORY) and whether zen or diff mode is active.
 .SH PANE-MANAGEMENT MODE
 Press
-.B Ctrl+w
+.B Alt+w
 to enter this mode.
 It remains active until
+.B Alt+w
+or
 .B Esc
 is pressed.
 .TP
@@ -140,7 +209,7 @@ Close the active pane.
 .B r
 Toggle split directions.
 .TP
-.B Esc
+.BR Alt+w " or " Esc
 Return to normal mode.
 .SH SEARCH
 Press
