@@ -1,6 +1,6 @@
 [package]
 name = "xwq"
-version = "0.0.0"
+version = "0.1.0"
 description = "No more settling for less. A lightning-fast, frictionless terminal pager written in Rust."
 edition = "2024"
 repository ="https://github.com/kognitara/xwq"
