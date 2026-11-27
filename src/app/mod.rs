@@ -23,6 +23,7 @@ use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 pub mod buffer;
+mod highlight;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -102,8 +103,6 @@ pub struct App {
     /// Tes données pures (ce que tu as déjà)
     pub buffers: HashMap<String, Buffer>,
     is_searching: bool,
-    search_query: String,
-    search_selection: Option<(String, SearchMatch)>,
     /// La liste de tes espaces de travail (1 à 9 max)
     pub workspaces: Vec<Workspace>,
     pub show_filenames: bool,
@@ -114,6 +113,8 @@ pub struct App {
     directory_files: Option<Vec<String>>,
     directory_page: usize,
     skipped_files: usize,
+    zen_mode: bool,
+    notice: Option<String>,
 }
 impl Default for App {
     fn default() -> Self {
@@ -132,8 +133,6 @@ impl Default for App {
             ts,
             buffers: Default::default(),
             is_searching: false,
-            search_query: Default::default(),
-            search_selection: None,
             workspaces: Default::default(),
             show_filenames: true,
             active_workspace: 0,
@@ -142,6 +141,8 @@ impl Default for App {
             directory_files: None,
             directory_page: 0,
             skipped_files: 0,
+            zen_mode: false,
+            notice: None,
         }
     }
 }
@@ -160,7 +161,15 @@ pub struct View {
     pub is_active: bool,
     pub scroll_x: usize,
     pub is_rotated: bool,
+    searches: HashMap<String, SearchState>,
 }
+
+#[derive(Debug, Clone, Default)]
+struct SearchState {
+    query: String,
+    selection: Option<SearchMatch>,
+}
+
 impl Default for View {
     fn default() -> Self {
         Self {
@@ -170,6 +179,7 @@ impl Default for View {
             is_active: true,
             scroll_x: 0,
             is_rotated: false, // La première vue a toujours le focus par défaut
+            searches: HashMap::new(),
         }
     }
 }
@@ -196,9 +206,143 @@ impl View {
     pub fn get_active_tab_hash(&self) -> Option<&String> {
         self.tabs.get(self.active_tab)
     }
+
+    fn current_search(&self) -> Option<&SearchState> {
+        self.searches.get(self.get_active_tab_hash()?)
+    }
+
+    fn current_search_mut(&mut self) -> Option<&mut SearchState> {
+        let hash = self.get_active_tab_hash()?.clone();
+        Some(self.searches.entry(hash).or_default())
+    }
 }
 
 impl App {
+    fn rotate_grid(&mut self, clockwise: bool) -> bool {
+        fn pair(node: &mut SplitNode, horizontal: bool) -> Option<(&mut View, &mut View)> {
+            match node {
+                SplitNode::Split {
+                    direction,
+                    left,
+                    right,
+                    ..
+                } if matches!(
+                    (*direction, horizontal),
+                    (SplitDirection::Horizontal, true) | (SplitDirection::Vertical, false)
+                ) =>
+                {
+                    match (&mut **left, &mut **right) {
+                        (SplitNode::Leaf(a), SplitNode::Leaf(b)) => Some((a, b)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        let Some(workspace) = self.workspaces.get_mut(self.active_workspace) else {
+            return false;
+        };
+        let SplitNode::Split {
+            direction,
+            left,
+            right,
+            ..
+        } = &mut workspace.root
+        else {
+            return false;
+        };
+        match (&**left, &**right) {
+            (SplitNode::Split { ratio: first, .. }, SplitNode::Split { ratio: second, .. })
+                if (first - second).abs() <= f32::EPSILON => {}
+            _ => return false,
+        }
+        let horizontal_children = matches!(direction, SplitDirection::Vertical);
+        let Some((a, b)) = pair(left, horizontal_children) else {
+            return false;
+        };
+        let Some((c, d)) = pair(right, horizontal_children) else {
+            return false;
+        };
+        let (top_left, top_right, bottom_right, bottom_left) = if horizontal_children {
+            (a, c, d, b)
+        } else {
+            (a, b, d, c)
+        };
+        if clockwise {
+            std::mem::swap(top_left, bottom_left);
+            std::mem::swap(top_right, bottom_left);
+            std::mem::swap(bottom_right, bottom_left);
+        } else {
+            std::mem::swap(bottom_right, bottom_left);
+            std::mem::swap(top_right, bottom_left);
+            std::mem::swap(top_left, bottom_left);
+        }
+        true
+    }
+
+    fn move_focus(&mut self, direction: char) {
+        fn collect(node: &SplitNode, area: Rect, views: &mut Vec<(Rect, bool)>) {
+            match node {
+                SplitNode::Leaf(view) => views.push((area, view.is_active)),
+                SplitNode::Split {
+                    direction,
+                    ratio,
+                    left,
+                    right,
+                } => {
+                    let (first, second) = area.split(*direction, *ratio);
+                    collect(left, first, views);
+                    collect(right, second, views);
+                }
+            }
+        }
+        let Some(workspace) = self.workspaces.get_mut(self.active_workspace) else {
+            return;
+        };
+        let mut views = Vec::new();
+        collect(
+            &workspace.root,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 10000,
+                height: 10000,
+            },
+            &mut views,
+        );
+        let Some((area, _)) = views.iter().find(|(_, active)| *active) else {
+            return;
+        };
+        let center = |rect: Rect| {
+            (
+                i32::from(rect.x) * 2 + i32::from(rect.width),
+                i32::from(rect.y) * 2 + i32::from(rect.height),
+            )
+        };
+        let (x, y) = center(*area);
+        let target = views
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (rect, active))| {
+                if *active {
+                    return None;
+                }
+                let (cx, cy) = center(*rect);
+                let (primary, secondary) = match direction {
+                    'h' => (x - cx, (y - cy).abs()),
+                    'l' => (cx - x, (y - cy).abs()),
+                    'k' => (y - cy, (x - cx).abs()),
+                    'j' => (cy - y, (x - cx).abs()),
+                    _ => return None,
+                };
+                (primary > 0).then_some((index, primary + secondary * 2, secondary))
+            })
+            .min_by_key(|(_, score, secondary)| (*score, *secondary));
+        if let Some((index, _, _)) = target {
+            Self::apply_focus_idx(&mut workspace.root, &mut 0, index);
+        }
+    }
+
     pub fn toggle_layout(&mut self) {
         if let Some(workspace) = self.workspaces.get_mut(self.active_workspace) {
             Self::recursive_toggle_direction(&mut workspace.root);
@@ -346,26 +490,22 @@ impl App {
     }
 
     fn navigate_search(&mut self, direction: Direction, include_line: bool) {
-        if self.search_query.is_empty() {
-            return;
-        }
-        let re = match Regex::new(&self.search_query) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
         if let Some(workspace) = self.workspaces.get_mut(self.active_workspace)
             && let Some(view) = Self::find_active_view_mut(&mut workspace.root)
-            && let Some(hash) = view.get_active_tab_hash()
-            && let Some(buffer) = self.buffers.get(hash)
+            && let Some(hash) = view.get_active_tab_hash().cloned()
+            && let Some(buffer) = self.buffers.get(&hash)
+            && let Some(search) = view.searches.get_mut(&hash)
         {
-            let selected = self
-                .search_selection
-                .as_ref()
-                .and_then(|(selected_hash, item)| {
-                    (selected_hash == hash && item.line == view.scroll_offset).then_some(*item)
-                });
-            let hash = hash.clone();
+            if search.query.is_empty() {
+                return;
+            }
+            let re = match Regex::new(&search.query) {
+                Ok(re) => re,
+                Err(_) => return,
+            };
+            let selected = search
+                .selection
+                .filter(|item| item.line == view.scroll_offset);
             if let Some(found) = search::navigate(
                 &buffer.lines,
                 &re,
@@ -377,11 +517,16 @@ impl App {
                 view.scroll_offset = found.line;
                 let column = buffer.lines[found.line][..found.start].chars().count();
                 view.scroll_x = column.saturating_sub(10);
-                self.search_selection = Some((hash, found));
+                search.selection = Some(found);
             } else {
-                self.search_selection = None;
+                search.selection = None;
             }
         }
+    }
+
+    fn active_search_mut(&mut self) -> Option<&mut SearchState> {
+        let workspace = self.workspaces.get_mut(self.active_workspace)?;
+        Self::find_active_view_mut(&mut workspace.root)?.current_search_mut()
     }
     pub fn cycle_focus(&mut self) {
         if let Some(workspace) = self.workspaces.get_mut(self.active_workspace) {
@@ -463,6 +608,7 @@ impl App {
 
                 // La nouvelle vue créée ne vole pas le focus à l'ancienne
                 new_view.is_active = false;
+                new_view.searches.clear();
 
                 *node = SplitNode::Split {
                     direction,
@@ -543,9 +689,14 @@ impl App {
         };
 
         // Lancement du rendu récursif depuis la racine du workspace actif
-        let root = &self.workspaces[self.active_workspace].root;
-        self.draw_node(root, area, &mut stdout)?;
+        self.draw_workspace(area, &mut stdout)?;
         if rows > 0 {
+            let active_view = self
+                .workspaces
+                .get(self.active_workspace)
+                .and_then(|workspace| Self::find_active_view(&workspace.root));
+            let active_search = active_view.and_then(View::current_search);
+            let query = active_search.map_or("", |search| search.query.as_str());
             let mut match_count = 0;
             let mut selected_index = None;
             let mut valid_regex = true;
@@ -566,8 +717,8 @@ impl App {
                     buffer.lines.len()
                 );
             }
-            if !self.search_query.is_empty() {
-                match Regex::new(&self.search_query) {
+            if !query.is_empty() {
+                match Regex::new(query) {
                     Ok(re) => {
                         if let Some(workspace) = self.workspaces.get(self.active_workspace)
                             && let Some(view) = Self::find_active_view(&workspace.root)
@@ -576,13 +727,9 @@ impl App {
                         {
                             for item in search::matches(&buffer.lines, &re) {
                                 match_count += 1;
-                                if self.search_selection.as_ref().is_some_and(
-                                    |(selected_hash, selected)| {
-                                        selected_hash == hash
-                                            && *selected == item
-                                            && item.line == view.scroll_offset
-                                    },
-                                ) {
+                                if active_search.and_then(|search| search.selection) == Some(item)
+                                    && item.line == view.scroll_offset
+                                {
                                     selected_index = Some(match_count);
                                 }
                             }
@@ -591,7 +738,11 @@ impl App {
                     Err(_) => valid_regex = false,
                 }
             }
-            let right = if !self.search_query.is_empty() {
+            let right = if let Some(notice) = &self.notice {
+                notice.clone()
+            } else if self.window_mode {
+                "Tab pane · Esc return".to_string()
+            } else if !query.is_empty() {
                 if !valid_regex {
                     "Invalid regex".to_string()
                 } else if match_count == 0 {
@@ -601,15 +752,17 @@ impl App {
                 } else {
                     format!("{match_count} matches")
                 }
+            } else if self.zen_mode {
+                "Zen · Alt+h/j/k/l pane · Alt+z exit".to_string()
             } else if self.skipped_files > 0 {
                 format!("{} skipped · see stderr", self.skipped_files)
             } else if self.directory_files.is_some() {
-                "PgUp/PgDn pages · q quit".to_string()
+                "Ctrl+w Tab pane · PgUp/PgDn pages".to_string()
             } else {
-                " / search · q quit".to_string()
+                "Ctrl+w Tab pane · / search · q quit".to_string()
             };
-            if self.is_searching || !self.search_query.is_empty() {
-                status = format!("/{}", self.search_query);
+            if self.is_searching || !query.is_empty() {
+                status = format!("/{query}");
             }
             let right: String = right.chars().take(cols as usize).collect();
             let left_width = (cols as usize).saturating_sub(right.chars().count() + 1);
@@ -633,7 +786,7 @@ impl App {
                     cols.saturating_sub(right.chars().count() as u16),
                     rows - 1
                 ),
-                SetForegroundColor(if valid_regex {
+                SetForegroundColor(if valid_regex && self.notice.is_none() {
                     Color::Rgb {
                         r: 153,
                         g: 193,
@@ -647,6 +800,24 @@ impl App {
             queue!(stdout, ResetColor)?;
         }
         stdout.flush()
+    }
+
+    fn draw_workspace(&self, area: Rect, stdout: &mut impl Write) -> std::io::Result<()> {
+        let root = &self.workspaces[self.active_workspace].root;
+        if self.zen_mode {
+            if let Some(view) = Self::find_active_view(root) {
+                let width = area.width.min(120);
+                let centered = Rect {
+                    x: area.x + (area.width - width) / 2,
+                    width,
+                    ..area
+                };
+                self.draw_node(&SplitNode::Leaf(view.clone()), centered, stdout)?;
+            }
+        } else {
+            self.draw_node(root, area, stdout)?;
+        }
+        Ok(())
     }
 
     fn draw_node(
@@ -786,11 +957,10 @@ impl App {
                     }
                 }
                 // 3. RENDU DES LIGNES (Vertical ou Horizontal)
-                let search_re = if !self.search_query.is_empty() {
-                    Regex::new(&self.search_query).ok()
-                } else {
-                    None
-                };
+                let active_search = view.is_active.then(|| view.current_search()).flatten();
+                let search_re = active_search
+                    .filter(|search| !search.query.is_empty())
+                    .and_then(|search| Regex::new(&search.query).ok());
                 let fallback_hash = String::new();
                 let active_hash = view.get_active_tab_hash().unwrap_or(&fallback_hash);
                 let extension = if let Some(buffer) = self.buffers.get(active_hash) {
@@ -811,7 +981,15 @@ impl App {
                 let mut h = HighlightLines::new(syntax, &self.ts.themes["nord"]);
 
                 // 2. PRÉCHAUFFAGE : On lit toutes les lignes cachées au-dessus de l'écran
-                if let Some(hash) = view.get_active_tab_hash()
+                let tree_highlights = (!is_diff_rendered)
+                    .then(|| {
+                        self.buffers
+                            .get(active_hash)
+                            .and_then(|buffer| buffer.highlights.as_ref())
+                    })
+                    .flatten();
+                if tree_highlights.is_none()
+                    && let Some(hash) = view.get_active_tab_hash()
                     && let Some(buffer) = self.buffers.get(hash)
                 {
                     for line in buffer.lines.iter().take(view.scroll_offset) {
@@ -852,7 +1030,78 @@ impl App {
                             .is_some()
                     });
 
-                    if is_search_match {
+                    if let Some(spans) =
+                        tree_highlights.and_then(|lines| lines.get(view.scroll_offset + i))
+                    {
+                        let matches: Vec<_> = search_re
+                            .as_ref()
+                            .map(|re| {
+                                search::visible_matches(line, re, start_byte, end_byte).collect()
+                            })
+                            .unwrap_or_default();
+                        let mut span_index = 0;
+                        let mut previous = None;
+                        let mut text = String::new();
+                        for (offset, character) in truncated.char_indices() {
+                            let byte = start_byte + offset;
+                            while span_index < spans.len() && spans[span_index].range.end <= byte {
+                                span_index += 1;
+                            }
+                            let foreground = spans
+                                .get(span_index)
+                                .filter(|span| span.range.contains(&byte))
+                                .map_or(
+                                    Color::Rgb {
+                                        r: 212,
+                                        g: 212,
+                                        b: 212,
+                                    },
+                                    |span| span.color,
+                                );
+                            let matched = matches
+                                .iter()
+                                .find(|item| item.start() <= byte && byte < item.end());
+                            let background = matched.map(|item| {
+                                if active_search
+                                    .and_then(|search| search.selection)
+                                    .is_some_and(|selected| {
+                                        selected.line == view.scroll_offset + i
+                                            && selected.start == item.start()
+                                            && selected.end == item.end()
+                                    })
+                                {
+                                    Color::Rgb {
+                                        r: 153,
+                                        g: 193,
+                                        b: 241,
+                                    }
+                                } else {
+                                    Color::White
+                                }
+                            });
+                            let style = (
+                                if background.is_some() {
+                                    Color::Black
+                                } else {
+                                    foreground
+                                },
+                                background,
+                            );
+                            if previous.is_some_and(|old| old != style) {
+                                queue!(stdout, Print(&text))?;
+                                text.clear();
+                            }
+                            if previous != Some(style) {
+                                queue!(stdout, ResetColor, SetForegroundColor(style.0))?;
+                                if let Some(background) = style.1 {
+                                    queue!(stdout, SetBackgroundColor(background))?;
+                                }
+                                previous = Some(style);
+                            }
+                            text.push(character);
+                        }
+                        queue!(stdout, Print(text))?;
+                    } else if is_search_match {
                         // --- 1. SURLIGNAGE DE LA RECHERCHE ---
                         let re = search_re.as_ref().unwrap();
                         h.highlight_line(line, &self.ps)
@@ -875,15 +1124,13 @@ impl App {
                                 stdout,
                                 SetForegroundColor(Color::Black),
                                 SetBackgroundColor(
-                                    if view.is_active
-                                        && self.search_selection.as_ref().is_some_and(
-                                            |(hash, selected)| {
-                                                Some(hash) == view.get_active_tab_hash()
-                                                    && selected.line == view.scroll_offset + i
-                                                    && selected.start == mat.start()
-                                                    && selected.end == mat.end()
-                                            }
-                                        )
+                                    if active_search
+                                        .and_then(|search| search.selection)
+                                        .is_some_and(|selected| {
+                                            selected.line == view.scroll_offset + i
+                                                && selected.start == mat.start()
+                                                && selected.end == mat.end()
+                                        })
                                     {
                                         Color::Rgb {
                                             r: 153,
@@ -913,8 +1160,9 @@ impl App {
                         queue!(stdout, SetForegroundColor(*base_color), Print(&truncated))?;
                     } else {
                         // --- 3. COLORATION SYNTAXIQUE (Nord) ---
-                        let ranges: Vec<(syntect::highlighting::Style, &str)> =
-                            h.highlight_line(line, &self.ps).unwrap();
+                        let ranges: Vec<(syntect::highlighting::Style, &str)> = h
+                            .highlight_line(line, &self.ps)
+                            .map_err(std::io::Error::other)?;
 
                         let mut chars_skipped = 0;
                         let mut chars_printed = 0;
@@ -1078,23 +1326,27 @@ impl App {
         path: Option<PathBuf>,
         content: String,
         last_modified: SystemTime,
-    ) -> String {
+    ) -> Result<String, String> {
         let base = hash(content.as_bytes());
         let mut h = base.clone();
         let mut suffix = 1;
         while let Some(existing) = self.buffers.get(&h) {
             if path.is_some() && existing.original_path == path {
-                return h;
+                return Ok(h);
             }
             h = format!("{base}-{suffix}");
             suffix += 1;
         }
+        let lines: Vec<String> = content.lines().map(str::to_string).collect();
+        let highlights = highlight::parse(path.as_deref(), &lines)
+            .map_err(|error| format!("{name}: {error}"))?;
         self.buffers.insert(
             h.clone(),
             Buffer {
                 original_name: name,
                 original_path: path,
-                lines: content.lines().map(str::to_string).collect(),
+                lines,
+                highlights,
                 last_modified,
             },
         );
@@ -1107,7 +1359,7 @@ impl App {
             // On donne automatiquement le focus au nouvel onglet
             view.active_tab = view.tabs.len() - 1;
         }
-        h
+        Ok(h)
     }
 
     pub fn add_file(&mut self, file: &Path) -> Result<String, String> {
@@ -1127,7 +1379,7 @@ impl App {
         let modified = fs::metadata(file)
             .and_then(|m| m.modified())
             .map_err(|error| format!("Cannot read metadata for {}: {error}", file.display()))?;
-        Ok(self.add_buffer(name, Some(file.to_path_buf()), content, modified))
+        self.add_buffer(name, Some(file.to_path_buf()), content, modified)
     }
 
     pub fn open_directory(&mut self, directory: &Path) -> Result<(), String> {
@@ -1216,8 +1468,21 @@ impl App {
         } else {
             self.directory_page.saturating_sub(1)
         };
-        self.search_selection = None;
         self.update_directory_grid();
+    }
+
+    fn invalidate_search_selections(&mut self, changed: &[String]) {
+        for workspace in &mut self.workspaces {
+            let mut views = Vec::new();
+            Self::collect_views_mut(&mut workspace.root, &mut views);
+            for view in views {
+                for hash in changed {
+                    if let Some(search) = view.searches.get_mut(hash) {
+                        search.selection = None;
+                    }
+                }
+            }
+        }
     }
 
     fn collect_views_mut<'a>(node: &'a mut SplitNode, views: &mut Vec<&'a mut View>) {
@@ -1264,7 +1529,7 @@ impl App {
                 if text.contains('\0') {
                     return Err("Cannot display stdin: contains NUL bytes".into());
                 }
-                self.add_buffer("stdin".into(), None, text, SystemTime::UNIX_EPOCH);
+                self.add_buffer("stdin".into(), None, text, SystemTime::UNIX_EPOCH)?;
             }
         }
         Ok(())
@@ -1303,6 +1568,40 @@ impl App {
             Self::recursive_adjust_ratio(&mut workspace.root, delta);
         }
     }
+
+    fn refresh_buffers(&mut self) -> bool {
+        let mut changed = Vec::new();
+        let mut redraw = false;
+        for (hash, buffer) in self.buffers.iter_mut() {
+            if let Some(path) = &buffer.original_path
+                && let Ok(metadata) = std::fs::metadata(path)
+                && let Ok(modified) = metadata.modified()
+                && modified > buffer.last_modified
+                && let Ok(new_content) = std::fs::read_to_string(path)
+            {
+                let lines: Vec<String> = new_content.lines().map(str::to_string).collect();
+                buffer.last_modified = modified;
+                match highlight::parse(Some(path), &lines) {
+                    Ok(highlights) => {
+                        buffer.lines = lines;
+                        buffer.highlights = highlights;
+                        changed.push(hash.clone());
+                    }
+                    Err(error) => {
+                        let message = format!("{}: {error}", path.display());
+                        eprintln!("xwq: {message}");
+                        self.notice = Some(format!("Reload failed: {message}"));
+                    }
+                }
+                redraw = true;
+            }
+        }
+        if !changed.is_empty() {
+            self.invalidate_search_selections(&changed);
+        }
+        redraw
+    }
+
     pub fn run(&mut self) -> ExitCode {
         let mut stdout = stdout();
 
@@ -1316,21 +1615,7 @@ impl App {
                 self.draw().expect("Erreur de rendu");
                 needs_redraw = false; // On baisse le drapeau une fois l'écran mis à jour
             }
-            for (_, buffer) in self.buffers.iter_mut() {
-                if let Some(path) = &buffer.original_path
-                    && let Ok(metadata) = std::fs::metadata(path)
-                    && let Ok(modified) = metadata.modified()
-                    && modified > buffer.last_modified
-                    && let Ok(new_content) = std::fs::read_to_string(path)
-                {
-                    buffer.lines = new_content.lines().map(|s| s.to_string()).collect();
-                    buffer.last_modified = modified;
-                    self.search_selection = None;
-
-                    // NOUVEAU : Le fichier a été modifié, on demande un rafraîchissement
-                    needs_redraw = true;
-                }
-            }
+            needs_redraw |= self.refresh_buffers();
 
             // B. Gestion des événements clavier
             if poll(Duration::from_millis(10)).expect("msg")
@@ -1338,24 +1623,47 @@ impl App {
                 && let Some(e) = event.as_key_event()
             {
                 needs_redraw = true;
-                if self.is_searching {
+                self.notice = None;
+                if e.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(e.code, KeyCode::Char('z' | 'Z'))
+                {
+                    self.zen_mode = !self.zen_mode;
+                } else if e.modifiers.contains(KeyModifiers::ALT)
+                    && matches!(e.code, KeyCode::Char('r' | 'R'))
+                {
+                    let clockwise =
+                        e.code == KeyCode::Char('r') && !e.modifiers.contains(KeyModifiers::SHIFT);
+                    if !self.rotate_grid(clockwise) {
+                        self.notice = Some("Rotation requires a 2x2 grid".into());
+                    }
+                } else if self.zen_mode
+                    && e.modifiers.contains(KeyModifiers::ALT)
+                    && let KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l')) = e.code
+                {
+                    self.move_focus(c);
+                } else if self.is_searching {
                     match e.code {
                         KeyCode::Esc => self.is_searching = false,
                         KeyCode::Enter => {
-                            if self.search_query.is_empty()
-                                || Regex::new(&self.search_query).is_ok()
-                            {
+                            let valid = self.active_search_mut().is_some_and(|search| {
+                                search.query.is_empty() || Regex::new(&search.query).is_ok()
+                            });
+                            if valid {
                                 self.navigate_search(Direction::Forward, true);
                                 self.is_searching = false;
                             }
                         }
                         KeyCode::Backspace => {
-                            self.search_query.pop();
-                            self.search_selection = None;
+                            if let Some(search) = self.active_search_mut() {
+                                search.query.pop();
+                                search.selection = None;
+                            }
                         }
                         KeyCode::Char(c) => {
-                            self.search_query.push(c);
-                            self.search_selection = None;
+                            if let Some(search) = self.active_search_mut() {
+                                search.query.push(c);
+                                search.selection = None;
+                            }
                         }
                         _ => {}
                     }
@@ -1386,9 +1694,10 @@ impl App {
                             self.copy_active_view_to_clipboard();
                         }
                         KeyCode::Char('/') => {
-                            self.is_searching = true;
-                            self.search_query.clear();
-                            self.search_selection = None;
+                            if let Some(search) = self.active_search_mut() {
+                                *search = SearchState::default();
+                                self.is_searching = true;
+                            }
                         }
                         KeyCode::Left if e.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_left();

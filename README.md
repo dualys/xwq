@@ -3,9 +3,14 @@
 > **xwq: No `more` settling for `less`.**
 
 `xwq` is a keyboard-oriented terminal pager written in Rust. It displays UTF-8
-text files and piped output with Nord syntax highlighting, regular-expression
-search and configurable split panes. A directory can be opened as a paged
-2 × 2 grid.
+text files and piped output with syntax highlighting, regular-expression search
+and configurable split panes. A directory can be opened as a paged 2 × 2 grid.
+
+Rust, Python, C, C++, Bash/Shell, JavaScript and TypeScript files use
+Tree-sitter with a VS Code Dark+-inspired palette. This includes JSX and TSX;
+`.h` files are treated as C. Other file types retain the existing Nord
+highlighting. Tree-sitter highlighting is computed when files are loaded or
+reloaded, and stored in memory.
 
 Files and piped input are loaded into memory, and rendering and searching run
 synchronously. Large inputs can therefore use substantial memory or be slow.
@@ -77,6 +82,9 @@ into memory, including those on later pages.
 | `/` | Enter a case-sensitive regular-expression search |
 | `n` / `N` | Next / previous occurrence, wrapping around |
 | `Ctrl+w` | Enter pane-management mode |
+| `Alt+r` / `Alt+Shift+r` | Rotate a 2 × 2 grid clockwise / counterclockwise |
+| `Alt+z` | Toggle zen mode |
+| `Alt+h` / `Alt+j` / `Alt+k` / `Alt+l` | In zen mode, focus the pane left / down / up / right |
 | `PageDown` / `PageUp` | Next / previous grid page, or workspace outside directory mode |
 | `>` / `<` | Increase / decrease the active split ratio |
 | `Ctrl+r` | Toggle rotated scroll directions for the active pane |
@@ -87,6 +95,16 @@ into memory, including those on later pages.
 
 In rotated scrolling mode, `j` / `k` scroll horizontally and `h` / `l` or
 `Shift+Left` / `Shift+Right` scroll vertically.
+
+Rotation moves entire panes, including their tabs, scroll positions and
+searches; focus follows the selected pane. It requires a 2 × 2 layout with
+aligned splits and shows a message if the layout is incompatible.
+
+Zen mode shows the focused pane centered (up to 120 columns wide) without
+removing the others. Directional shortcuts select another pane in the underlying
+layout. Press `Alt+z` again to restore the layout and its pane states. Normal
+pane-management commands remain available, including explicitly closing a pane.
+Some terminals may reserve or intercept Alt shortcuts.
 
 ### Pane-management mode
 
@@ -109,7 +127,10 @@ keeping the entered expression.
 
 The status bar counts all matches in the active file, including multiple
 matches on one line. The selected match is blue; other visible matches are
-white. Search is line-based and case-sensitive. To use a case-insensitive
+white. Search and highlighting apply only to the active pane and its current
+file. Each pane remembers its own search separately for each file; a new split
+starts without a search. Changing directory pages resets pane searches along with
+the layout. Search is line-based and case-sensitive. To use a case-insensitive
 expression, prefix it with `(?i)`, for example `(?i)forest`.
 
 ## License

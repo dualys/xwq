@@ -19,9 +19,15 @@ xwq \- keyboard-oriented terminal pager
 .SH DESCRIPTION
 .B xwq
 displays UTF-8 text files and piped input in a terminal.
-It provides Nord syntax highlighting, regular-expression searching,
+It provides syntax highlighting, regular-expression searching,
 file tabs and split panes.
 Input must not contain NUL bytes.
+.PP
+Rust, Python, C, C++, Bash/Shell, JavaScript and TypeScript files use
+Tree-sitter with a VS Code Dark+-inspired palette, including JSX and TSX.
+Files ending in .h are treated as C.
+Other file types retain Nord highlighting.
+Tree-sitter highlighting is calculated on load and reload and stored in memory.
 .PP
 Files and piped input are loaded into memory.
 Piped input is read to completion before the pager opens; it is not a
@@ -63,6 +69,24 @@ Select the next or previous occurrence, wrapping around.
 .TP
 .B Ctrl+w
 Enter pane-management mode.
+.TP
+.BR Alt+r " or " Alt+Shift+r
+Rotate the panes of an aligned two-by-two grid clockwise or counterclockwise.
+Entire panes move, including tabs, scroll positions and searches;
+focus follows the selected pane.
+An incompatible layout is reported in the status bar.
+.TP
+.B Alt+z
+Toggle zen mode.
+Only the selected pane is shown, centered at up to 120 columns wide;
+the other panes remain in the underlying layout.
+Press again to restore that layout and pane states.
+Explicit pane-management commands, including close, still operate in zen mode.
+.TP
+.BR Alt+h ", " Alt+j ", " Alt+k " or " Alt+l
+In zen mode, focus the pane to the left, below, above or right in the
+underlying layout.
+Some terminals reserve or intercept Alt shortcuts.
 .TP
 .BR PageDown " or " PageUp
 Move to the next or previous directory page, or workspace outside
@@ -128,6 +152,10 @@ The status bar counts occurrences in the active file, including multiple
 occurrences on one line.
 The selected occurrence is highlighted in blue and other visible matches
 in white.
+Search and highlighting apply only to the active pane and its current file.
+Each pane remembers its search separately for each file; a new split starts
+without a search.
+Changing directory pages resets pane searches along with the layout.
 .PP
 Search is line-based and case-sensitive.
 Prefix an expression with
