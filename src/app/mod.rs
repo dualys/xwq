@@ -7,25 +7,26 @@ use crossterm::{
     event::{self, KeyCode, KeyModifiers},
     execute, queue,
     style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
-    terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode, size},
+    terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mode, enable_raw_mode, size},
 };
 use regex::Regex;
 use std::io::{BufWriter, Cursor, IsTerminal, Read, stdin};
+use std::io::{Write, stdout};
 use std::time::{Duration, SystemTime};
 use std::{
     collections::HashMap,
-    fs::{File, create_dir_all, read_to_string},
-    path::PathBuf,
+    fs,
+    path::{Path, PathBuf},
     process::ExitCode,
-};
-use std::{
-    fs::remove_dir_all,
-    io::{Write, stdout},
 };
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
 use syntect::parsing::SyntaxSet;
 pub mod buffer;
+mod search;
+#[cfg(test)]
+mod tests;
+use search::{Direction, SearchMatch};
 use similar::{ChangeTag, TextDiff};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -102,6 +103,7 @@ pub struct App {
     pub buffers: HashMap<String, Buffer>,
     is_searching: bool,
     search_query: String,
+    search_selection: Option<(String, SearchMatch)>,
     /// La liste de tes espaces de travail (1 à 9 max)
     pub workspaces: Vec<Workspace>,
     pub show_filenames: bool,
@@ -109,6 +111,9 @@ pub struct App {
     pub active_workspace: usize,
     pub window_mode: bool,
     pub is_diff_mode: bool,
+    directory_files: Option<Vec<String>>,
+    directory_page: usize,
+    skipped_files: usize,
 }
 impl Default for App {
     fn default() -> Self {
@@ -128,11 +133,15 @@ impl Default for App {
             buffers: Default::default(),
             is_searching: false,
             search_query: Default::default(),
+            search_selection: None,
             workspaces: Default::default(),
             show_filenames: true,
             active_workspace: 0,
             window_mode: false,
             is_diff_mode: false,
+            directory_files: None,
+            directory_page: 0,
+            skipped_files: 0,
         }
     }
 }
@@ -329,40 +338,14 @@ impl App {
         }
     }
     pub fn search_next(&mut self) {
-        if self.search_query.is_empty() {
-            return;
-        }
-        let re = match Regex::new(&self.search_query) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        if let Some(workspace) = self.workspaces.get_mut(self.active_workspace)
-            && let Some(view) = Self::find_active_view_mut(&mut workspace.root)
-            && let Some(hash) = view.get_active_tab_hash()
-            && let Some(buffer) = self.buffers.get(hash)
-        {
-            let current = view.scroll_offset;
-
-            // Cherche vers le bas
-            for (i, line) in buffer.lines.iter().enumerate().skip(current + 1) {
-                if re.is_match(line) {
-                    view.scroll_offset = i;
-                    return; // Trouvé, on arrête
-                }
-            }
-            // Wrap-around (reprend du début)
-            for (i, line) in buffer.lines.iter().enumerate().take(current + 1) {
-                if re.is_match(line) {
-                    view.scroll_offset = i;
-                    return;
-                }
-            }
-        }
+        self.navigate_search(Direction::Forward, false);
     }
 
-    // Nouvelle fonction pour chercher vers le haut (Précédent)
     pub fn search_previous(&mut self) {
+        self.navigate_search(Direction::Backward, false);
+    }
+
+    fn navigate_search(&mut self, direction: Direction, include_line: bool) {
         if self.search_query.is_empty() {
             return;
         }
@@ -376,22 +359,27 @@ impl App {
             && let Some(hash) = view.get_active_tab_hash()
             && let Some(buffer) = self.buffers.get(hash)
         {
-            let current = view.scroll_offset;
-            let total_lines = buffer.lines.len();
-
-            // Cherche vers le haut (on inverse l'itérateur)
-            for i in (0..current).rev() {
-                if re.is_match(&buffer.lines[i]) {
-                    view.scroll_offset = i;
-                    return;
-                }
-            }
-            // Wrap-around (reprend de la fin)
-            for i in (current..total_lines).rev() {
-                if re.is_match(&buffer.lines[i]) {
-                    view.scroll_offset = i;
-                    return;
-                }
+            let selected = self
+                .search_selection
+                .as_ref()
+                .and_then(|(selected_hash, item)| {
+                    (selected_hash == hash && item.line == view.scroll_offset).then_some(*item)
+                });
+            let hash = hash.clone();
+            if let Some(found) = search::navigate(
+                &buffer.lines,
+                &re,
+                view.scroll_offset,
+                selected,
+                direction,
+                include_line,
+            ) {
+                view.scroll_offset = found.line;
+                let column = buffer.lines[found.line][..found.start].chars().count();
+                view.scroll_x = column.saturating_sub(10);
+                self.search_selection = Some((hash, found));
+            } else {
+                self.search_selection = None;
             }
         }
     }
@@ -508,10 +496,6 @@ impl App {
         }
     }
 
-    pub fn cleanup_temp_files(&self) {
-        let _ = remove_dir_all("/tmp/dwx");
-    }
-
     /// Saute directement à un workspace spécifique (pour les raccourcis 1 à 9)
     pub fn go_to_workspace(&mut self, index: usize) {
         if index < self.workspaces.len() {
@@ -532,7 +516,15 @@ impl App {
         queue!(stdout, Clear(ClearType::All))?;
 
         // Rendu de l'indicateur de workspace en haut à droite
-        let ws_text = format!("[{}/{}]", self.active_workspace + 1, self.workspaces.len());
+        let ws_text = if let Some(files) = &self.directory_files {
+            format!(
+                "[{}/{}]",
+                self.directory_page + 1,
+                files.len().div_ceil(4).max(1)
+            )
+        } else {
+            format!("[{}/{}]", self.active_workspace + 1, self.workspaces.len())
+        };
         let x_pos = cols.saturating_sub(ws_text.len() as u16);
         queue!(
             stdout,
@@ -542,83 +534,116 @@ impl App {
             ResetColor
         )?;
 
-        // Définir la zone de dessin (on laisse 2 lignes pour la barre d'onglets)
+        // Reserve the last row for the status bar.
         let area = Rect {
             x: 0,
             y: 2,
             width: cols,
-            height: rows.saturating_sub(2),
+            height: rows.saturating_sub(3),
         };
 
         // Lancement du rendu récursif depuis la racine du workspace actif
         let root = &self.workspaces[self.active_workspace].root;
         self.draw_node(root, area, &mut stdout)?;
-        if self.is_searching || !self.search_query.is_empty() {
+        if rows > 0 {
             let mut match_count = 0;
+            let mut selected_index = None;
             let mut valid_regex = true;
-
-            // 1. Calcul des occurrences
+            let mut status = "No file".to_string();
+            if let Some(workspace) = self.workspaces.get(self.active_workspace)
+                && let Some(view) = Self::find_active_view(&workspace.root)
+                && let Some(hash) = view.get_active_tab_hash()
+                && let Some(buffer) = self.buffers.get(hash)
+            {
+                status = format!(
+                    "{}  ·  line {}/{}",
+                    buffer.original_name,
+                    if buffer.lines.is_empty() {
+                        0
+                    } else {
+                        view.scroll_offset.saturating_add(1).min(buffer.lines.len())
+                    },
+                    buffer.lines.len()
+                );
+            }
             if !self.search_query.is_empty() {
                 match Regex::new(&self.search_query) {
                     Ok(re) => {
-                        // On récupère le texte du panneau actif
                         if let Some(workspace) = self.workspaces.get(self.active_workspace)
                             && let Some(view) = Self::find_active_view(&workspace.root)
                             && let Some(hash) = view.get_active_tab_hash()
                             && let Some(buffer) = self.buffers.get(hash)
                         {
-                            // On compte les correspondances sur chaque ligne
-                            for line in &buffer.lines {
-                                match_count += re.find_iter(line).count();
+                            for item in search::matches(&buffer.lines, &re) {
+                                match_count += 1;
+                                if self.search_selection.as_ref().is_some_and(
+                                    |(selected_hash, selected)| {
+                                        selected_hash == hash
+                                            && *selected == item
+                                            && item.line == view.scroll_offset
+                                    },
+                                ) {
+                                    selected_index = Some(match_count);
+                                }
                             }
                         }
                     }
-                    Err(_) => valid_regex = false, // Si on est en train de taper un truc invalide (ex: "[a-")
+                    Err(_) => valid_regex = false,
                 }
             }
-
-            // 2. Affichage de la requête à gauche
+            let right = if !self.search_query.is_empty() {
+                if !valid_regex {
+                    "Invalid regex".to_string()
+                } else if match_count == 0 {
+                    "No results".to_string()
+                } else if let Some(index) = selected_index {
+                    format!("{index}/{match_count} matches")
+                } else {
+                    format!("{match_count} matches")
+                }
+            } else if self.skipped_files > 0 {
+                format!("{} skipped · see stderr", self.skipped_files)
+            } else if self.directory_files.is_some() {
+                "PgUp/PgDn pages · q quit".to_string()
+            } else {
+                " / search · q quit".to_string()
+            };
+            if self.is_searching || !self.search_query.is_empty() {
+                status = format!("/{}", self.search_query);
+            }
+            let right: String = right.chars().take(cols as usize).collect();
+            let left_width = (cols as usize).saturating_sub(right.chars().count() + 1);
+            let left: String = status.chars().take(left_width).collect();
             queue!(
                 stdout,
-                crossterm::cursor::MoveTo(0, rows.saturating_sub(1)), // Tout en bas
-                SetBackgroundColor(Color::Black),
-                Clear(ClearType::CurrentLine), // Nettoie la ligne pour éviter les résidus
-                SetForegroundColor(Color::White),
-                Print(format!("/{}", self.search_query)),
-            )?;
-
-            // 3. Affichage du compteur à droite
-            if !self.search_query.is_empty() {
-                // On prépare le texte
-                let count_str = if !valid_regex {
-                    "[Invalid regex]".to_string()
-                } else if match_count == 0 {
-                    "[No results]".to_string()
+                crossterm::cursor::MoveTo(0, rows - 1),
+                SetBackgroundColor(Color::Rgb {
+                    r: 36,
+                    g: 36,
+                    b: 36
+                }),
+                SetForegroundColor(Color::Rgb {
+                    r: 238,
+                    g: 238,
+                    b: 238
+                }),
+                Clear(ClearType::CurrentLine),
+                Print(left),
+                crossterm::cursor::MoveTo(
+                    cols.saturating_sub(right.chars().count() as u16),
+                    rows - 1
+                ),
+                SetForegroundColor(if valid_regex {
+                    Color::Rgb {
+                        r: 153,
+                        g: 193,
+                        b: 241,
+                    }
                 } else {
-                    format!(
-                        "[{} occurrence{}]",
-                        match_count,
-                        if match_count > 1 { "s" } else { "" }
-                    )
-                };
-                // On prépare la couleur
-                let count_color = if !valid_regex || match_count == 0 {
                     Color::Red
-                } else {
-                    Color::Green
-                };
-
-                // On calcule la position X pour l'aligner à droite
-                let x_pos = cols.saturating_sub(count_str.len() as u16);
-
-                queue!(
-                    stdout,
-                    crossterm::cursor::MoveTo(x_pos, rows.saturating_sub(1)),
-                    SetForegroundColor(count_color),
-                    Print(count_str),
-                )?;
-            }
-
+                }),
+                Print(right),
+            )?;
             queue!(stdout, ResetColor)?;
         }
         stdout.flush()
@@ -632,25 +657,50 @@ impl App {
     ) -> std::io::Result<()> {
         match node {
             SplitNode::Leaf(view) => {
+                if area.width == 0 || area.height == 0 {
+                    return Ok(());
+                }
                 // 1. Rendu des onglets pour cette vue
                 let mut x_offset = area.x;
                 if view.is_active {
                     queue!(
                         stdout,
                         crossterm::cursor::MoveTo(area.x, area.y),
-                        SetBackgroundColor(Color::Black),
-                        SetForegroundColor(Color::Green),
+                        SetBackgroundColor(Color::Rgb {
+                            r: 36,
+                            g: 36,
+                            b: 36
+                        }),
+                        SetForegroundColor(Color::Rgb {
+                            r: 153,
+                            g: 193,
+                            b: 241
+                        }),
                         Print("▶ "),
                         ResetColor
                     )?;
                     x_offset += 2;
                 }
+                if view.tabs.is_empty() && self.directory_files.is_some() {
+                    queue!(
+                        stdout,
+                        crossterm::cursor::MoveTo(x_offset, area.y),
+                        SetForegroundColor(Color::DarkGrey),
+                        Print("[empty]"),
+                        ResetColor
+                    )?;
+                }
                 for (i, tab_hash) in view.tabs.iter().enumerate() {
+                    let remaining = area.x.saturating_add(area.width).saturating_sub(x_offset);
+                    if remaining == 0 {
+                        break;
+                    }
                     let text = if self.show_filenames {
                         &self.buffers[tab_hash].original_name
                     } else {
                         tab_hash
                     };
+                    let text: String = text.chars().take(remaining as usize).collect();
 
                     queue!(stdout, crossterm::cursor::MoveTo(x_offset, area.y))?;
                     if i == view.active_tab {
@@ -658,7 +708,7 @@ impl App {
                             stdout,
                             SetForegroundColor(Color::White),
                             SetAttribute(Attribute::Underlined),
-                            Print(text),
+                            Print(&text),
                             ResetColor,
                             SetAttribute(Attribute::NoUnderline)
                         )?;
@@ -666,11 +716,11 @@ impl App {
                         queue!(
                             stdout,
                             SetForegroundColor(Color::DarkGrey),
-                            Print(text),
+                            Print(&text),
                             ResetColor
                         )?;
                     }
-                    x_offset += text.len() as u16 + 1;
+                    x_offset = x_offset.saturating_add(text.chars().count() as u16 + 1);
                 }
 
                 // 2. PRÉPARATION DU CONTENU (Side-by-Side Diff ou Normal)
@@ -747,7 +797,8 @@ impl App {
                     // On extrait l'extension (ex: "rs", "toml", "md"), sinon on utilise "txt"
                     buffer
                         .original_path
-                        .extension()
+                        .as_ref()
+                        .and_then(|path| path.extension())
                         .and_then(|ext| ext.to_str())
                         .unwrap_or("txt")
                 } else {
@@ -788,18 +839,28 @@ impl App {
                         .skip(view.scroll_x)
                         .take(area.width as usize)
                         .collect();
+                    let start_byte = line
+                        .char_indices()
+                        .nth(view.scroll_x)
+                        .map_or(line.len(), |(offset, _)| offset);
 
                     // On vérifie si la ligne contient une occurrence de la recherche
-                    let is_search_match =
-                        search_re.as_ref().is_some_and(|re| re.is_match(&truncated));
+                    let end_byte = start_byte + truncated.len();
+                    let is_search_match = search_re.as_ref().is_some_and(|re| {
+                        search::visible_matches(line, re, start_byte, end_byte)
+                            .next()
+                            .is_some()
+                    });
 
                     if is_search_match {
                         // --- 1. SURLIGNAGE DE LA RECHERCHE ---
                         let re = search_re.as_ref().unwrap();
+                        h.highlight_line(line, &self.ps)
+                            .map_err(std::io::Error::other)?;
                         let mut last_end = 0;
-                        for mat in re.find_iter(&truncated) {
-                            let start = mat.start();
-                            let end = mat.end();
+                        for mat in search::visible_matches(line, re, start_byte, end_byte) {
+                            let start = mat.start().max(start_byte) - start_byte;
+                            let end = mat.end().min(end_byte) - start_byte;
 
                             if start > last_end {
                                 if *base_color != Color::Reset {
@@ -813,7 +874,26 @@ impl App {
                             queue!(
                                 stdout,
                                 SetForegroundColor(Color::Black),
-                                SetBackgroundColor(Color::White),
+                                SetBackgroundColor(
+                                    if view.is_active
+                                        && self.search_selection.as_ref().is_some_and(
+                                            |(hash, selected)| {
+                                                Some(hash) == view.get_active_tab_hash()
+                                                    && selected.line == view.scroll_offset + i
+                                                    && selected.start == mat.start()
+                                                    && selected.end == mat.end()
+                                            }
+                                        )
+                                    {
+                                        Color::Rgb {
+                                            r: 153,
+                                            g: 193,
+                                            b: 241,
+                                        }
+                                    } else {
+                                        Color::White
+                                    }
+                                ),
                                 Print(&truncated[start..end]),
                                 ResetColor
                             )?;
@@ -992,32 +1072,29 @@ impl App {
         });
         self
     }
-    pub fn add_file(&mut self, file: &PathBuf) -> &mut Self {
-        let name = file
-            .file_name()
-            .expect("no filename")
-            .to_str()
-            .expect("msg")
-            .to_string();
-        let h = hash(file);
-        let _ = create_dir_all("/tmp/dwx");
-
-        // Récupère le timestamp de modification du fichier
-        let last_modified = std::fs::metadata(file)
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-
+    fn add_buffer(
+        &mut self,
+        name: String,
+        path: Option<PathBuf>,
+        content: String,
+        last_modified: SystemTime,
+    ) -> String {
+        let base = hash(content.as_bytes());
+        let mut h = base.clone();
+        let mut suffix = 1;
+        while let Some(existing) = self.buffers.get(&h) {
+            if path.is_some() && existing.original_path == path {
+                return h;
+            }
+            h = format!("{base}-{suffix}");
+            suffix += 1;
+        }
         self.buffers.insert(
             h.clone(),
             Buffer {
-                original_name: name.to_string(),
-                original_path: file.clone(),
-                temp_path: PathBuf::from(format!("/tmp/dwx/{h}")),
-                lines: read_to_string(file)
-                    .expect("failed to get content")
-                    .lines()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<String>>(),
+                original_name: name,
+                original_path: path,
+                lines: content.lines().map(str::to_string).collect(),
                 last_modified,
             },
         );
@@ -1030,7 +1107,117 @@ impl App {
             // On donne automatiquement le focus au nouvel onglet
             view.active_tab = view.tabs.len() - 1;
         }
-        self
+        h
+    }
+
+    pub fn add_file(&mut self, file: &Path) -> Result<String, String> {
+        let name = file
+            .file_name()
+            .ok_or_else(|| format!("Invalid file name: {}", file.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let content = fs::read_to_string(file)
+            .map_err(|error| format!("Cannot read {} as UTF-8 text: {error}", file.display()))?;
+        if content.contains('\0') {
+            return Err(format!(
+                "Cannot display {}: contains NUL bytes",
+                file.display()
+            ));
+        }
+        let modified = fs::metadata(file)
+            .and_then(|m| m.modified())
+            .map_err(|error| format!("Cannot read metadata for {}: {error}", file.display()))?;
+        Ok(self.add_buffer(name, Some(file.to_path_buf()), content, modified))
+    }
+
+    pub fn open_directory(&mut self, directory: &Path) -> Result<(), String> {
+        let entries = fs::read_dir(directory)
+            .map_err(|error| format!("Cannot read directory {}: {error}", directory.display()))?;
+        let mut paths = Vec::new();
+        self.skipped_files = 0;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!("xwq: skipped entry in {}: {error}", directory.display());
+                    self.skipped_files += 1;
+                    continue;
+                }
+            };
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    eprintln!("xwq: skipped {}: {error}", entry.path().display());
+                    self.skipped_files += 1;
+                    continue;
+                }
+            };
+            if kind.is_file() {
+                paths.push(entry.path());
+            }
+        }
+        paths.sort();
+        let mut files = Vec::new();
+        for path in paths {
+            match self.add_file(&path) {
+                Ok(hash) => files.push(hash),
+                Err(error) => {
+                    eprintln!("xwq: skipped: {error}");
+                    self.skipped_files += 1;
+                }
+            }
+        }
+        self.directory_files = Some(files);
+        self.directory_page = 0;
+        self.update_directory_grid();
+        Ok(())
+    }
+
+    fn update_directory_grid(&mut self) {
+        let Some(files) = &self.directory_files else {
+            return;
+        };
+        let view = |index: usize| {
+            let mut view = View {
+                is_active: index == 0,
+                ..View::default()
+            };
+            if let Some(hash) = files.get(self.directory_page * 4 + index) {
+                view.tabs.push(hash.clone());
+            }
+            SplitNode::Leaf(view)
+        };
+        let column = |top, bottom| SplitNode::Split {
+            direction: SplitDirection::Horizontal,
+            ratio: 0.5,
+            left: Box::new(top),
+            right: Box::new(bottom),
+        };
+        if let Some(workspace) = self.workspaces.get_mut(self.active_workspace) {
+            workspace.root = SplitNode::Split {
+                direction: SplitDirection::Vertical,
+                ratio: 0.5,
+                left: Box::new(column(view(0), view(2))),
+                right: Box::new(column(view(1), view(3))),
+            };
+        }
+    }
+
+    fn change_directory_page(&mut self, forward: bool) {
+        let Some(files) = &self.directory_files else {
+            return;
+        };
+        let pages = files.len().div_ceil(4).max(1);
+        self.directory_page = if forward {
+            (self.directory_page + 1).min(pages - 1)
+        } else {
+            self.directory_page.saturating_sub(1)
+        };
+        self.search_selection = None;
+        self.update_directory_grid();
     }
 
     fn collect_views_mut<'a>(node: &'a mut SplitNode, views: &mut Vec<&'a mut View>) {
@@ -1044,11 +1231,6 @@ impl App {
     }
 
     pub fn make(&mut self) -> &mut Self {
-        for x in self.buffers.values() {
-            let mut f = File::create(&x.temp_path).expect("failed to create file");
-            f.write_all(x.lines.join("\n").as_bytes()).expect("msg");
-            f.sync_all().expect("failed to gen");
-        }
         self
     }
 
@@ -1069,33 +1251,23 @@ impl App {
             }
         }
     }
-    pub fn add_stdin(&mut self) -> &mut Self {
+    pub fn add_stdin(&mut self) -> Result<(), String> {
         let mut stdin = stdin();
-
-        // On vérifie si on reçoit des données d'un pipe (ex: cat *.rs | dwx)
         if !stdin.is_terminal() {
             let mut content = Vec::new();
-
-            // On lit tout le pipe
-            if stdin.read_to_end(&mut content).is_ok() {
-                // On s'assure que le dossier de travail existe
-                let _ = create_dir_all("/tmp/dwx");
-
-                // On crée un fichier temporaire pour stocker le flux
-                let temp_file_path = PathBuf::from("/tmp/dwx/stdin_pipe.txt");
-
-                if let Ok(mut f) = File::create(&temp_file_path)
-                    && f.write_all(&content).is_ok()
-                {
-                    // On force l'écriture sur le disque
-                    let _ = f.sync_all();
-
-                    // Et on réutilise ta fonction magique comme pour n'importe quel fichier !
-                    self.add_file(&temp_file_path);
+            stdin
+                .read_to_end(&mut content)
+                .map_err(|error| format!("Cannot read stdin: {error}"))?;
+            if !content.is_empty() {
+                let text = String::from_utf8(content)
+                    .map_err(|error| format!("Stdin is not UTF-8: {error}"))?;
+                if text.contains('\0') {
+                    return Err("Cannot display stdin: contains NUL bytes".into());
                 }
+                self.add_buffer("stdin".into(), None, text, SystemTime::UNIX_EPOCH);
             }
         }
-        self
+        Ok(())
     }
     fn recursive_adjust_ratio(node: &mut SplitNode, delta: f32) -> bool {
         match node {
@@ -1145,13 +1317,15 @@ impl App {
                 needs_redraw = false; // On baisse le drapeau une fois l'écran mis à jour
             }
             for (_, buffer) in self.buffers.iter_mut() {
-                if let Ok(metadata) = std::fs::metadata(&buffer.original_path)
+                if let Some(path) = &buffer.original_path
+                    && let Ok(metadata) = std::fs::metadata(path)
                     && let Ok(modified) = metadata.modified()
                     && modified > buffer.last_modified
-                    && let Ok(new_content) = std::fs::read_to_string(&buffer.original_path)
+                    && let Ok(new_content) = std::fs::read_to_string(path)
                 {
                     buffer.lines = new_content.lines().map(|s| s.to_string()).collect();
                     buffer.last_modified = modified;
+                    self.search_selection = None;
 
                     // NOUVEAU : Le fichier a été modifié, on demande un rafraîchissement
                     needs_redraw = true;
@@ -1168,14 +1342,20 @@ impl App {
                     match e.code {
                         KeyCode::Esc => self.is_searching = false,
                         KeyCode::Enter => {
-                            self.search_next();
-                            self.is_searching = false;
+                            if self.search_query.is_empty()
+                                || Regex::new(&self.search_query).is_ok()
+                            {
+                                self.navigate_search(Direction::Forward, true);
+                                self.is_searching = false;
+                            }
                         }
                         KeyCode::Backspace => {
                             self.search_query.pop();
+                            self.search_selection = None;
                         }
                         KeyCode::Char(c) => {
                             self.search_query.push(c);
+                            self.search_selection = None;
                         }
                         _ => {}
                     }
@@ -1208,6 +1388,7 @@ impl App {
                         KeyCode::Char('/') => {
                             self.is_searching = true;
                             self.search_query.clear();
+                            self.search_selection = None;
                         }
                         KeyCode::Left if e.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_left();
@@ -1254,6 +1435,12 @@ impl App {
                             self.window_mode = true
                         }
 
+                        KeyCode::PageDown if self.directory_files.is_some() => {
+                            self.change_directory_page(true)
+                        }
+                        KeyCode::PageUp if self.directory_files.is_some() => {
+                            self.change_directory_page(false)
+                        }
                         KeyCode::PageDown => self.next_workspace(),
                         KeyCode::PageUp => self.previous_workspace(),
                         KeyCode::Char('>') => self.adjust_active_ratio(0.05),
@@ -1264,7 +1451,6 @@ impl App {
                             }
                         }
                         KeyCode::Char('q') => {
-                            self.cleanup_temp_files();
                             break;
                         }
                         KeyCode::Char('n') => self.search_next(),
@@ -1283,14 +1469,8 @@ impl App {
         // Cette étape est vitale pour rendre le terminal à l'utilisateur dans un état propre
         execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show,)
             .expect("Échec de la restauration de l'écran");
-        enable_raw_mode().expect("Échec de la désactivation du mode brut");
+        disable_raw_mode().expect("Échec de la désactivation du mode brut");
 
         ExitCode::SUCCESS
-    }
-}
-
-impl Drop for App {
-    fn drop(&mut self) {
-        self.cleanup_temp_files();
     }
 }

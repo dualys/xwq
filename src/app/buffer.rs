@@ -7,10 +7,7 @@ pub struct Buffer {
     pub original_name: String,
 
     /// Le chemin du fichier d'origine
-    pub original_path: PathBuf,
-
-    /// L'emplacement du fichier temporaire sur ton système (ex: "/tmp/79ecefd.dwx")
-    pub temp_path: PathBuf,
+    pub original_path: Option<PathBuf>,
 
     /// Le contenu découpé en lignes pour faciliter la pagination par crossterm.
     /// (Beaucoup plus facile à manipuler qu'une seule énorme String)
@@ -24,8 +21,7 @@ impl Default for Buffer {
     fn default() -> Self {
         Self {
             original_name: String::new(),
-            original_path: PathBuf::new(),
-            temp_path: PathBuf::new(),
+            original_path: None,
             lines: Vec::new(),
             last_modified: SystemTime::UNIX_EPOCH,
         }
