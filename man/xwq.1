@@ -1,0 +1,162 @@
+.TH XWQ 1 "November 2026" "xwq" "User Commands"
+.SH NAME
+xwq \- keyboard-oriented terminal pager
+.SH SYNOPSIS
+.B xwq
+.RI [ FILE ...]
+.br
+.B xwq
+.I DIRECTORY
+.br
+.I COMMAND
+.B | xwq
+.br
+.B xwq
+.BR \-h | \-\-help
+.br
+.B xwq
+.BR \-V | \-\-version
+.SH DESCRIPTION
+.B xwq
+displays UTF-8 text files and piped input in a terminal.
+It provides Nord syntax highlighting, regular-expression searching,
+file tabs and split panes.
+Input must not contain NUL bytes.
+.PP
+Files and piped input are loaded into memory.
+Piped input is read to completion before the pager opens; it is not a
+live stream.
+Rendering and searching are synchronous, so large inputs can use
+substantial memory or be slow.
+.PP
+An explicit file that cannot be read as UTF-8 text causes an error.
+Changes to open files are reloaded when detected.
+.SH DIRECTORY GRID
+When passed a directory as its only path argument,
+.B xwq
+displays its files in a paged two-by-two grid, ordered by file name.
+Each page contains up to four files.
+.B PageDown
+and
+.B PageUp
+change pages; changing pages restores the grid and resets pane positions.
+.PP
+Only non-hidden regular files directly inside the directory are included.
+Subdirectories and symbolic links are not followed.
+Unreadable files, invalid UTF-8 and files containing NUL bytes are skipped.
+The status bar shows the count and standard error contains the details.
+A directory cannot be combined with other paths or non-empty piped input.
+All included files are loaded into memory, including files on later pages.
+.SH NORMAL MODE
+.TP
+.BR j " or " Down ", " k " or " Up
+Scroll down or up.
+.TP
+.BR Tab " or " Right ", " Shift+Tab " or " Left
+Select the next or previous file tab in the active pane.
+.TP
+.B /
+Enter a regular-expression search.
+.TP
+.BR n " or " N
+Select the next or previous occurrence, wrapping around.
+.TP
+.B Ctrl+w
+Enter pane-management mode.
+.TP
+.BR PageDown " or " PageUp
+Move to the next or previous directory page, or workspace outside
+directory mode.
+.TP
+.BR > " or " <
+Increase or decrease the active split ratio.
+.TP
+.B Ctrl+r
+Toggle rotated scroll directions for the active pane.
+In rotated mode,
+.B j
+and
+.B k
+scroll horizontally, while
+.BR h ", " l ", " Shift+Left
+and
+.B Shift+Right
+scroll vertically.
+.TP
+.B d
+Toggle diff mode for the first two panes.
+If there is only one pane, enabling diff mode splits it and selects the
+next file tab in the new pane.
+.TP
+.B y
+Copy the active file content to the clipboard, if available.
+.TP
+.B F2
+Toggle file names and buffer identifiers in tabs.
+.TP
+.B q
+Quit.
+.SH PANE-MANAGEMENT MODE
+Press
+.B Ctrl+w
+to enter this mode.
+It remains active until
+.B Esc
+is pressed.
+.TP
+.BR v " or " h
+Split the active pane vertically or horizontally.
+.TP
+.B Tab
+Cycle pane focus.
+.TP
+.B q
+Close the active pane.
+.TP
+.B r
+Toggle split directions.
+.TP
+.B Esc
+Return to normal mode.
+.SH SEARCH
+Press
+.B /
+and enter a regular expression.
+.B Enter
+selects the first occurrence at or after the current line.
+The status bar counts occurrences in the active file, including multiple
+occurrences on one line.
+The selected occurrence is highlighted in blue and other visible matches
+in white.
+.PP
+Search is line-based and case-sensitive.
+Prefix an expression with
+.B (?i)
+for case-insensitive matching.
+Invalid expressions are reported in the status bar and can be edited
+before pressing
+.BR Enter .
+.B Esc
+leaves search input and keeps the entered expression.
+.SH EXAMPLES
+.nf
+xwq README.md
+xwq src/main.rs Cargo.toml
+xwq src
+printf 'first\ensecond\en' | xwq
+.fi
+.SH EXIT STATUS
+.TP
+.B 0
+The pager exited normally.
+.TP
+.B 1
+An input error occurred.
+.TP
+.B 2
+Invalid command-line arguments were supplied.
+.SH NOTES
+Buffer identifiers use BLAKE3 hashes.
+They do not encrypt file contents.
+.SH LICENSE
+AGPL-3.0-or-later.
