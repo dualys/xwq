@@ -10,7 +10,7 @@ use crossterm::{
     terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mode, enable_raw_mode, size},
 };
 use regex::Regex;
-use std::io::{BufWriter, Cursor, IsTerminal, Read, stdin};
+use std::io::{BufWriter, Cursor, IsTerminal, stdin};
 use std::io::{Write, stdout};
 use std::time::{Duration, SystemTime};
 use std::{
@@ -100,7 +100,8 @@ impl Default for SplitNode {
 pub struct App {
     pub ps: SyntaxSet,
     pub ts: ThemeSet,
-    /// Tes données pures (ce que tu as déjà)
+    stdin_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    last_clock: String,
     pub buffers: HashMap<String, Buffer>,
     is_searching: bool,
     /// La liste de tes espaces de travail (1 à 9 max)
@@ -137,6 +138,7 @@ impl Default for App {
         Self {
             ps: SyntaxSet::load_defaults_newlines(),
             ts,
+            last_clock: String::new(),
             buffers: Default::default(),
             is_searching: false,
             workspaces: Default::default(),
@@ -148,6 +150,7 @@ impl Default for App {
             show_line_numbers: false,
             file_search: None,
             directory_prompt: None,
+            stdin_rx: None,
         }
     }
 }
@@ -162,6 +165,7 @@ pub struct Workspace {
 }
 #[derive(Debug, Clone)]
 pub struct View {
+    pub follow_tail: bool,
     /// La liste des hash des fichiers ouverts dans cette vue (les onglets/tabs)
     pub tabs: Vec<String>,
     /// L'onglet actuellement visible
@@ -183,6 +187,7 @@ struct SearchState {
 impl Default for View {
     fn default() -> Self {
         Self {
+            follow_tail: false,
             tabs: Vec::new(),
             active_tab: 0,
             scroll_offset: 0,
@@ -229,6 +234,12 @@ impl View {
 
 impl App {
     fn mode_label(&self) -> String {
+        let is_following = self
+            .workspaces
+            .get(self.active_workspace)
+            .and_then(|w| Self::find_active_view(&w.root))
+            .is_some_and(|v| v.follow_tail);
+
         let mode = if self.directory_prompt.is_some() {
             "DIRECTORY"
         } else if self.file_search.is_some() {
@@ -241,7 +252,7 @@ impl App {
             "NORMAL"
         };
         format!(
-            "[{mode}{}{}]",
+            "[{mode}{}{}{}]",
             if self.zen_mode { "+ZEN" } else { "" },
             if self
                 .workspaces
@@ -251,7 +262,8 @@ impl App {
                 "+DIFF"
             } else {
                 ""
-            }
+            },
+            if is_following { "+FOLLOW" } else { "" }
         )
     }
 
@@ -542,7 +554,79 @@ impl App {
             view.scroll_offset += 1; // Droite = Bas
         }
     }
+    fn visible_tail_offset(&self, total_lines: usize) -> usize {
+        let (_, rows) = size().unwrap_or((80, 24));
+        // Hauteur disponible : rows - 3 (en-tête + barre d'état) - 1 (barre d'onglets)
+        let visible_lines = (rows as usize).saturating_sub(4).max(1);
+        total_lines.saturating_sub(visible_lines)
+    }
 
+    pub fn scroll_top(&mut self) {
+        if let Some(workspace) = self.workspaces.get_mut(self.active_workspace)
+            && let Some(view) = Self::find_active_view_mut(&mut workspace.root)
+        {
+            view.scroll_offset = 0;
+            view.follow_tail = false;
+        }
+    }
+    pub fn scroll_bottom(&mut self) {
+        let total = self
+            .workspaces
+            .get(self.active_workspace)
+            .and_then(|w| Self::find_active_view(&w.root))
+            .and_then(|v| v.get_active_tab_hash())
+            .and_then(|h| self.buffers.get(h))
+            .map(|b| b.lines.len());
+
+        if let Some(total) = total {
+            let offset = self.visible_tail_offset(total);
+            if let Some(w) = self.workspaces.get_mut(self.active_workspace)
+                && let Some(view) = Self::find_active_view_mut(&mut w.root)
+            {
+                view.scroll_offset = offset;
+            }
+        }
+    }
+
+    pub fn toggle_follow_tail(&mut self) {
+        let total = self
+            .workspaces
+            .get(self.active_workspace)
+            .and_then(|w| Self::find_active_view(&w.root))
+            .and_then(|v| v.get_active_tab_hash())
+            .and_then(|h| self.buffers.get(h))
+            .map(|b| b.lines.len());
+
+        let offset = total.map(|t| self.visible_tail_offset(t));
+        if let Some(w) = self.workspaces.get_mut(self.active_workspace)
+            && let Some(view) = Self::find_active_view_mut(&mut w.root)
+        {
+            view.follow_tail = !view.follow_tail;
+            if view.follow_tail
+                && let Some(offset) = offset
+            {
+                view.scroll_offset = offset;
+            }
+        }
+    }
+
+    fn sync_following_views(&mut self) {
+        let (_, rows) = size().unwrap_or((80, 24));
+        let visible_lines = (rows as usize).saturating_sub(4).max(1);
+
+        for workspace in &mut self.workspaces {
+            let mut views = Vec::new();
+            Self::collect_views_mut(&mut workspace.root, &mut views);
+            for view in views {
+                if view.follow_tail
+                    && let Some(hash) = view.get_active_tab_hash()
+                    && let Some(buffer) = self.buffers.get(hash)
+                {
+                    view.scroll_offset = buffer.lines.len().saturating_sub(visible_lines);
+                }
+            }
+        }
+    }
     // Nouvelle fonction pour trouver la vue active sans la modifier
     pub fn find_active_view(node: &SplitNode) -> Option<&View> {
         match node {
@@ -815,126 +899,143 @@ impl App {
         } else if self.file_search.is_some() {
             self.draw_file_search(area, &mut stdout)?;
         }
-        if rows > 0 {
-            let active_view = self
-                .workspaces
-                .get(self.active_workspace)
-                .and_then(|workspace| Self::find_active_view(&workspace.root));
-            let active_search = active_view.and_then(View::current_search);
-            let query = active_search.map_or("", |search| search.query.as_str());
-            let mut match_count = 0;
-            let mut selected_index = None;
-            let mut valid_regex = true;
-            let mut status = "No file".to_string();
-            if let Some(workspace) = self.workspaces.get(self.active_workspace)
-                && let Some(view) = Self::find_active_view(&workspace.root)
-                && let Some(hash) = view.get_active_tab_hash()
-                && let Some(buffer) = self.buffers.get(hash)
-            {
-                status = format!(
-                    "{}  ·  line {}/{}",
-                    buffer.original_name,
-                    if buffer.lines.is_empty() {
-                        0
-                    } else {
-                        view.scroll_offset.saturating_add(1).min(buffer.lines.len())
-                    },
-                    buffer.lines.len()
-                );
-            }
-            if !query.is_empty() {
-                match Regex::new(query) {
-                    Ok(re) => {
-                        if let Some(workspace) = self.workspaces.get(self.active_workspace)
-                            && let Some(view) = Self::find_active_view(&workspace.root)
-                            && let Some(hash) = view.get_active_tab_hash()
-                            && let Some(buffer) = self.buffers.get(hash)
-                        {
-                            for item in search::matches(&buffer.lines, &re) {
-                                match_count += 1;
-                                if active_search.and_then(|search| search.selection) == Some(item)
-                                    && item.line == view.scroll_offset
-                                {
-                                    selected_index = Some(match_count);
-                                }
+        let active_view = self
+            .workspaces
+            .get(self.active_workspace)
+            .and_then(|workspace| Self::find_active_view(&workspace.root));
+        let active_search = active_view.and_then(View::current_search);
+        let query = active_search.map_or("", |search| search.query.as_str());
+        let mut match_count = 0;
+        let mut selected_index = None;
+        let mut valid_regex = true;
+        let mut status = "No file".to_string();
+        if let Some(workspace) = self.workspaces.get(self.active_workspace)
+            && let Some(view) = Self::find_active_view(&workspace.root)
+            && let Some(hash) = view.get_active_tab_hash()
+            && let Some(buffer) = self.buffers.get(hash)
+        {
+            status = format!(
+                "{}  ·  line {}/{}",
+                buffer.original_name,
+                if buffer.lines.is_empty() {
+                    0
+                } else {
+                    view.scroll_offset.saturating_add(1).min(buffer.lines.len())
+                },
+                buffer.lines.len()
+            );
+        }
+        if !query.is_empty() {
+            match Regex::new(query) {
+                Ok(re) => {
+                    if let Some(workspace) = self.workspaces.get(self.active_workspace)
+                        && let Some(view) = Self::find_active_view(&workspace.root)
+                        && let Some(hash) = view.get_active_tab_hash()
+                        && let Some(buffer) = self.buffers.get(hash)
+                    {
+                        for item in search::matches(&buffer.lines, &re) {
+                            match_count += 1;
+                            if active_search.and_then(|search| search.selection) == Some(item)
+                                && item.line == view.scroll_offset
+                            {
+                                selected_index = Some(match_count);
                             }
                         }
                     }
-                    Err(_) => valid_regex = false,
                 }
+                Err(_) => valid_regex = false,
             }
-            let right = if let Some(notice) = &self.notice {
-                notice.clone()
-            } else if self.directory_prompt.is_some() {
-                "Enter open · Esc cancel".to_string()
-            } else if self.file_search.is_some() {
-                "Up/Down · Enter open · Esc cancel".to_string()
-            } else if self.window_mode {
-                "Tab pane · Alt+w/Esc exit".to_string()
-            } else if !query.is_empty() {
-                if !valid_regex {
-                    "Invalid regex".to_string()
-                } else if match_count == 0 {
-                    "No results".to_string()
-                } else if let Some(index) = selected_index {
-                    format!("{index}/{match_count} matches")
-                } else {
-                    format!("{match_count} matches")
-                }
-            } else if self.zen_mode {
-                "Zen · Alt+h/j/k/l pane · Alt+z exit".to_string()
-            } else if workspace.skipped_files > 0 {
-                format!("{} skipped · see stderr", workspace.skipped_files)
-            } else if workspace.directory_files.is_some() {
-                "Alt+w Tab pane · PgUp/PgDn pages".to_string()
+        }
+        let right = if let Some(notice) = &self.notice {
+            notice.clone()
+        } else if self.directory_prompt.is_some() {
+            "Enter open · Esc cancel".to_string()
+        } else if self.file_search.is_some() {
+            "Up/Down · Enter open · Esc cancel".to_string()
+        } else if self.window_mode {
+            "Tab pane · Alt+w/Esc exit".to_string()
+        } else if !query.is_empty() {
+            if !valid_regex {
+                "Invalid regex".to_string()
+            } else if match_count == 0 {
+                "No results".to_string()
+            } else if let Some(index) = selected_index {
+                format!("{index}/{match_count} matches")
             } else {
-                "Alt+w Tab pane · / search · q quit".to_string()
-            };
-            if let Some(path) = &self.directory_prompt {
-                status = format!("Open directory: {path}");
-            } else if let Some(file_search) = &self.file_search {
-                status = format!("Find file: {}", file_search.query);
-            } else if self.is_searching || !query.is_empty() {
-                status = format!("/{query}");
+                format!("{match_count} matches")
             }
-            let mode = self.mode_label();
-            status = format!("{mode} {status}");
-            let available_right = (cols as usize).saturating_sub(mode.len().min(cols as usize) + 1);
-            let right: String = right.chars().take(available_right).collect();
-            let left_width = (cols as usize).saturating_sub(right.chars().count() + 1);
-            let left: String = status.chars().take(left_width).collect();
+        } else if self.zen_mode {
+            "Zen · Alt+h/j/k/l pane · Alt+z exit".to_string()
+        } else if workspace.skipped_files > 0 {
+            format!("{} skipped · see stderr", workspace.skipped_files)
+        } else if workspace.directory_files.is_some() {
+            "Alt+w Tab pane · PgUp/PgDn pages".to_string()
+        } else {
+            "Alt+w Tab pane · / search · q quit".to_string()
+        };
+        if let Some(path) = &self.directory_prompt {
+            status = format!("Open directory: {path}");
+        } else if let Some(file_search) = &self.file_search {
+            status = format!("Find file: {}", file_search.query);
+        } else if self.is_searching || !query.is_empty() {
+            status = format!("/{query}");
+        }
+        let mode = self.mode_label();
+        status = format!("{mode} {status}");
+        let clock = chrono::Local::now().format("%H:%M:%S").to_string();
+        let show_clock = cols as usize >= mode.len() + clock.len() + 4;
+        let bar_width = if show_clock {
+            (cols as usize).saturating_sub(clock.len() + 1)
+        } else {
+            cols as usize
+        };
+        let available_right = bar_width.saturating_sub(mode.len().min(bar_width) + 1);
+        let right: String = right.chars().take(available_right).collect();
+        let left_width = bar_width.saturating_sub(right.chars().count() + 1);
+        let left: String = status.chars().take(left_width).collect();
+        queue!(
+            stdout,
+            crossterm::cursor::MoveTo(0, rows - 1),
+            SetBackgroundColor(Color::Rgb {
+                r: 36,
+                g: 36,
+                b: 36
+            }),
+            SetForegroundColor(Color::Rgb {
+                r: 238,
+                g: 238,
+                b: 238
+            }),
+            Clear(ClearType::CurrentLine),
+            Print(left),
+            crossterm::cursor::MoveTo(
+                bar_width.saturating_sub(right.chars().count()) as u16,
+                rows - 1
+            ),
+            SetForegroundColor(if valid_regex && self.notice.is_none() {
+                Color::Rgb {
+                    r: 153,
+                    g: 193,
+                    b: 241,
+                }
+            } else {
+                Color::Red
+            }),
+            Print(right),
+        )?;
+        if show_clock {
             queue!(
                 stdout,
-                crossterm::cursor::MoveTo(0, rows - 1),
-                SetBackgroundColor(Color::Rgb {
-                    r: 36,
-                    g: 36,
-                    b: 36
-                }),
+                crossterm::cursor::MoveTo(cols.saturating_sub(clock.len() as u16), rows - 1),
                 SetForegroundColor(Color::Rgb {
-                    r: 238,
-                    g: 238,
-                    b: 238
+                    r: 153,
+                    g: 193,
+                    b: 241,
                 }),
-                Clear(ClearType::CurrentLine),
-                Print(left),
-                crossterm::cursor::MoveTo(
-                    cols.saturating_sub(right.chars().count() as u16),
-                    rows - 1
-                ),
-                SetForegroundColor(if valid_regex && self.notice.is_none() {
-                    Color::Rgb {
-                        r: 153,
-                        g: 193,
-                        b: 241,
-                    }
-                } else {
-                    Color::Red
-                }),
-                Print(right),
+                Print(clock),
             )?;
-            queue!(stdout, ResetColor)?;
         }
+        queue!(stdout, ResetColor)?;
         stdout.flush()
     }
 
@@ -1851,21 +1952,34 @@ impl App {
             }
         }
     }
+    // Remplace add_stdin(&mut self) dans src/app/mod.rs :
     pub fn add_stdin(&mut self) -> Result<(), String> {
-        let mut stdin = stdin();
-        if !stdin.is_terminal() {
-            let mut content = Vec::new();
-            stdin
-                .read_to_end(&mut content)
-                .map_err(|error| format!("Cannot read stdin: {error}"))?;
-            if !content.is_empty() {
-                let text = String::from_utf8(content)
-                    .map_err(|error| format!("Stdin is not UTF-8: {error}"))?;
-                if text.contains('\0') {
-                    return Err("Cannot display stdin: contains NUL bytes".into());
+        if !stdin().is_terminal() {
+            let h = self.add_buffer("stdin".into(), None, String::new(), SystemTime::UNIX_EPOCH)?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let reader = std::io::BufReader::new(stdin());
+                for line in reader.lines() {
+                    match line {
+                        Ok(text) if text.contains('\0') => {
+                            let _ = tx.send(Err("Cannot display stdin: contains NUL bytes".into()));
+                            break;
+                        }
+                        Ok(text) => {
+                            if tx.send(Ok(text)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(format!("Cannot read stdin: {err}")));
+                            break;
+                        }
+                    }
                 }
-                self.add_buffer("stdin".into(), None, text, SystemTime::UNIX_EPOCH)?;
-            }
+            });
+            self.stdin_rx = Some(rx);
+            let _ = h;
         }
         Ok(())
     }
@@ -1937,6 +2051,46 @@ impl App {
         redraw
     }
 
+    fn poll_stdin(&mut self) -> bool {
+        // Dans poll_stdin(&mut self) (lorsqu'une ligne `line` arrive) :
+        let mut updated = false;
+        let Some(rx) = &self.stdin_rx else {
+            return false;
+        };
+        let mut disconnected = false;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                Ok(line) => {
+                    if let Some(buf) = self
+                        .buffers
+                        .values_mut()
+                        .find(|b| b.original_name == "stdin")
+                    {
+                        let (clean_line, spans) = highlight::parse_ansi(&line);
+                        buf.lines.push(clean_line);
+                        buf.highlights.get_or_insert_with(Vec::new).push(spans);
+                        updated = true;
+                    }
+                }
+                Err(err) => {
+                    self.notice = Some(err);
+                    disconnected = true;
+                    updated = true;
+                    break;
+                }
+            }
+        }
+        if matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ) || disconnected
+        {
+            self.stdin_rx = None;
+        }
+        self.sync_following_views();
+        updated
+    }
+
     pub fn run(&mut self) -> ExitCode {
         let mut stdout = stdout();
 
@@ -1950,8 +2104,12 @@ impl App {
                 self.draw().expect("Erreur de rendu");
                 needs_redraw = false; // On baisse le drapeau une fois l'écran mis à jour
             }
-            needs_redraw |= self.refresh_buffers();
-
+            let current_clock = chrono::Local::now().format("%H:%M:%S").to_string(); // ou "%H:%M:%S" pour les secondes
+            if current_clock != self.last_clock {
+                self.last_clock = current_clock;
+                needs_redraw = true;
+            }
+            needs_redraw |= self.refresh_buffers() || self.poll_stdin();
             // B. Gestion des événements clavier
             if poll(Duration::from_millis(10)).expect("msg")
                 && let Ok(event) = event::read()
@@ -2158,6 +2316,12 @@ impl App {
                         {
                             self.change_directory_page(false)
                         }
+                        KeyCode::Home | KeyCode::Char('g') => self.scroll_top(),
+                        KeyCode::End | KeyCode::Char('G') => self.scroll_bottom(),
+                        KeyCode::Char('F') => self.toggle_follow_tail(),
+                        KeyCode::Up | KeyCode::Char('k') => self.scroll_up(),
+                        KeyCode::Down | KeyCode::Char('j') => self.scroll_down(),
+
                         KeyCode::PageDown => self.next_workspace(),
                         KeyCode::PageUp => self.previous_workspace(),
                         KeyCode::Char('>') => self.adjust_active_ratio(0.05),
@@ -2175,8 +2339,6 @@ impl App {
                         KeyCode::F(2) => self.show_filenames = !self.show_filenames,
                         KeyCode::Tab | KeyCode::Right => self.next_tab_action(),
                         KeyCode::BackTab | KeyCode::Left => self.previous_tab_action(),
-                        KeyCode::Up | KeyCode::Char('k') => self.scroll_up(),
-                        KeyCode::Down | KeyCode::Char('j') => self.scroll_down(),
                         _ => {}
                     }
                 }

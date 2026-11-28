@@ -44,6 +44,95 @@ pub struct Span {
     pub color: Color,
 }
 
+pub fn parse_ansi(raw_line: &str) -> (String, Vec<Span>) {
+    let default_color = Color::Rgb {
+        r: 212,
+        g: 212,
+        b: 212,
+    };
+    let mut clean = String::with_capacity(raw_line.len());
+    let mut spans: Vec<Span> = Vec::new();
+    let mut current_color = default_color;
+    let mut chars = raw_line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next(); // consomme '['
+            let mut params = String::new();
+            while let Some(&c) = chars.peek() {
+                chars.next();
+                if c.is_ascii_alphabetic() {
+                    if c == 'm' {
+                        current_color = apply_sgr(&params, current_color, default_color);
+                    }
+                    break;
+                }
+                params.push(c);
+            }
+        } else {
+            let start = clean.len();
+            clean.push(ch);
+            let end = clean.len();
+            if let Some(last) = spans.last_mut()
+                && last.color == current_color
+                && last.range.end == start
+            {
+                last.range.end = end;
+            } else {
+                spans.push(Span {
+                    range: start..end,
+                    color: current_color,
+                });
+            }
+        }
+    }
+
+    (clean, spans)
+}
+
+fn apply_sgr(params: &str, current: Color, default_color: Color) -> Color {
+    if params.is_empty() {
+        return default_color;
+    }
+    let codes: Vec<u8> = params
+        .split(';')
+        .filter_map(|p| p.parse::<u8>().ok())
+        .collect();
+    let mut color = current;
+    let mut i = 0;
+    while i < codes.len() {
+        match codes[i] {
+            0 | 39 => color = default_color,
+            30 => color = Color::Black,
+            31 | 91 => color = Color::Red,
+            32 | 92 => color = Color::Green,
+            33 | 93 => color = Color::Yellow,
+            34 | 94 => color = Color::Blue,
+            35 | 95 => color = Color::Magenta,
+            36 | 96 => color = Color::Cyan,
+            37 | 97 => color = Color::White,
+            90 => color = Color::DarkGrey,
+            38 if codes.get(i + 1) == Some(&5) => {
+                if let Some(&idx) = codes.get(i + 2) {
+                    color = Color::AnsiValue(idx);
+                    i += 2;
+                }
+            }
+            38 if codes.get(i + 1) == Some(&2) => {
+                if let (Some(&r), Some(&g), Some(&b)) =
+                    (codes.get(i + 2), codes.get(i + 3), codes.get(i + 4))
+                {
+                    color = Color::Rgb { r, g, b };
+                    i += 4;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    color
+}
+
 fn color(index: usize) -> Color {
     let (r, g, b) = match CAPTURES[index] {
         "comment" => (106, 153, 85),
