@@ -29,6 +29,58 @@ mod search;
 mod tests;
 use search::{Direction, SearchMatch};
 use similar::{ChangeTag, TextDiff};
+pub type UrlFetchResult = (String, Result<(String, Option<String>), String>);
+
+fn fetch_url_content(url: &str) -> Result<(String, Option<String>), String> {
+    let response = reqwest::blocking::Client::builder()
+        .user_agent("xwq-pager/1.0")
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?
+        .get(url)
+        .send()
+        .map_err(|e| format!("Cannot fetch {url}: {e}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {} for {url}", status));
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let raw_text = response
+        .text()
+        .map_err(|e| format!("Cannot read {url} as UTF-8 text: {e}"))?;
+
+    if raw_text.contains('\0') {
+        return Err(format!("Cannot display {url}: contains NUL bytes"));
+    }
+
+    if content_type.contains("json")
+        || raw_text.trim_start().starts_with('{')
+        || raw_text.trim_start().starts_with('[')
+    {
+        match serde_json::from_str::<serde_json::Value>(&raw_text) {
+            Ok(val) => Ok((
+                serde_json::to_string_pretty(&val).unwrap_or(raw_text),
+                Some("json".to_string()),
+            )),
+            Err(_) => Ok((raw_text, Some("json".to_string()))),
+        }
+    } else {
+        let clean_path = url.split('?').next().unwrap_or(url);
+        let ext = Path::new(clean_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_string);
+        Ok((raw_text, ext))
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Rect {
@@ -115,6 +167,8 @@ pub struct App {
     show_line_numbers: bool,
     file_search: Option<FileSearch>,
     directory_prompt: Option<String>,
+    url_rx: Option<std::sync::mpsc::Receiver<UrlFetchResult>>,
+    last_url_poll: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -151,6 +205,8 @@ impl Default for App {
             file_search: None,
             directory_prompt: None,
             stdin_rx: None,
+            url_rx: None,
+            last_url_poll: None,
         }
     }
 }
@@ -233,6 +289,116 @@ impl View {
 }
 
 impl App {
+    pub fn add_url(&mut self, url: &str) -> Result<String, String> {
+        let (content, virtual_ext) = fetch_url_content(url)?;
+        let hint_path = virtual_ext.map(|ext| PathBuf::from(format!("remote.{ext}")));
+        let h = self.add_buffer(url.to_string(), hint_path, content, SystemTime::UNIX_EPOCH)?;
+        if let Some(buf) = self.buffers.get_mut(&h) {
+            buf.source_url = Some(url.to_string());
+        }
+        Ok(h)
+    }
+
+    pub fn refresh_url_buffer(&mut self, hash: String) {
+        if self.url_rx.is_some() {
+            return; // Une requête est déjà en cours
+        }
+        let Some(url) = self.buffers.get(&hash).and_then(|b| b.source_url.clone()) else {
+            return;
+        };
+        self.notice = Some(format!("Refreshing {url}..."));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = fetch_url_content(&url);
+            let _ = tx.send((hash, res));
+        });
+        self.url_rx = Some(rx);
+    }
+
+    pub fn refresh_active_url(&mut self) {
+        let hash = self
+            .workspaces
+            .get(self.active_workspace)
+            .and_then(|w| Self::find_active_view(&w.root))
+            .and_then(|v| v.get_active_tab_hash())
+            .cloned();
+
+        if let Some(h) = hash {
+            if self
+                .buffers
+                .get(&h)
+                .and_then(|b| b.source_url.as_ref())
+                .is_some()
+            {
+                self.refresh_url_buffer(h);
+            } else {
+                self.notice = Some("Active buffer is not a URL".into());
+            }
+        }
+    }
+
+    fn poll_urls(&mut self) -> bool {
+        let mut updated = false;
+
+        // 1. Réception d'une réponse HTTP terminée
+        if let Some(rx) = &self.url_rx
+            && let Ok((hash, result)) = rx.try_recv()
+        {
+            self.url_rx = None;
+            updated = true;
+            match result {
+                Ok((new_content, virtual_ext)) => {
+                    if let Some(buffer) = self.buffers.get_mut(&hash) {
+                        let lines: Vec<String> = new_content.lines().map(str::to_string).collect();
+                        let hint_path =
+                            virtual_ext.map(|ext| PathBuf::from(format!("remote.{ext}")));
+                        buffer.highlights = highlight::parse(hint_path.as_deref(), &lines)
+                            .ok()
+                            .flatten();
+                        buffer.lines = lines;
+                        buffer.last_modified = SystemTime::now();
+                        self.notice = Some("Updated".into());
+                    }
+                    self.invalidate_search_selections(&[hash]);
+                    self.sync_following_views();
+                }
+                Err(err) => {
+                    self.notice = Some(format!("Refresh failed: {err}"));
+                }
+            }
+        }
+
+        // 2. Rafraîchissement automatique toutes les 3s si +FOLLOW (F) est actif sur une URL
+        if self.url_rx.is_none() {
+            let should_poll = self
+                .last_url_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+
+            if should_poll {
+                let followed_url_hash = self.workspaces.iter().find_map(|w| {
+                    let mut views = Vec::new();
+                    Self::collect_views(&w.root, &mut views);
+                    views.into_iter().find_map(|v| {
+                        if v.follow_tail {
+                            let h = v.get_active_tab_hash()?;
+                            self.buffers.get(h)?.source_url.as_ref()?;
+                            Some(h.clone())
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+                if let Some(h) = followed_url_hash {
+                    self.last_url_poll = Some(std::time::Instant::now());
+                    self.refresh_url_buffer(h);
+                }
+            }
+        }
+
+        updated
+    }
+
     fn mode_label(&self) -> String {
         let is_following = self
             .workspaces
@@ -1747,6 +1913,7 @@ impl App {
         self.buffers.insert(
             h.clone(),
             Buffer {
+                source_url: None,
                 original_name: name,
                 original_path: path,
                 lines,
@@ -1784,61 +1951,6 @@ impl App {
             .and_then(|m| m.modified())
             .map_err(|error| format!("Cannot read metadata for {}: {error}", file.display()))?;
         self.add_buffer(name, Some(file.to_path_buf()), content, modified)
-    }
-
-    pub fn add_url(&mut self, url: &str) -> Result<String, String> {
-        let response = reqwest::blocking::Client::builder()
-            .user_agent("xwq-pager/1.0")
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client error: {e}"))?
-            .get(url)
-            .send()
-            .map_err(|e| format!("Cannot fetch {url}: {e}"))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("HTTP {} for {url}", status));
-        }
-
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-
-        let raw_text = response
-            .text()
-            .map_err(|e| format!("Cannot read {url} as UTF-8 text: {e}"))?;
-
-        if raw_text.contains('\0') {
-            return Err(format!("Cannot display {url}: contains NUL bytes"));
-        }
-
-        // Si la réponse est du JSON (ex: API Kōgnitara), on le formate proprement
-        let (content, virtual_ext) = if content_type.contains("json")
-            || raw_text.trim_start().starts_with('{')
-            || raw_text.trim_start().starts_with('[')
-        {
-            match serde_json::from_str::<serde_json::Value>(&raw_text) {
-                Ok(val) => (
-                    serde_json::to_string_pretty(&val).unwrap_or(raw_text),
-                    Some("json"),
-                ),
-                Err(_) => (raw_text, Some("json")),
-            }
-        } else {
-            let clean_path = url.split('?').next().unwrap_or(url);
-            let ext = Path::new(clean_path).extension().and_then(|e| e.to_str());
-            (raw_text, ext)
-        };
-
-        // Chemin virtuel uniquement pour déclencher le bon surlignage (Syntect / Tree-sitter)
-        // Note : refresh_buffers() ignore ce chemin car fs::metadata() renverra Err
-        let hint_path = virtual_ext.map(|ext| PathBuf::from(format!("remote.{ext}")));
-
-        self.add_buffer(url.to_string(), hint_path, content, SystemTime::UNIX_EPOCH)
     }
 
     pub fn open_directory(&mut self, directory: &Path) -> Result<(), String> {
@@ -2171,6 +2283,9 @@ impl App {
                 needs_redraw = true;
             }
             needs_redraw |= self.refresh_buffers() || self.poll_stdin();
+
+            needs_redraw |= self.poll_urls();
+
             // B. Gestion des événements clavier
             if poll(Duration::from_millis(10)).expect("msg")
                 && let Ok(event) = event::read()
@@ -2380,9 +2495,9 @@ impl App {
                         KeyCode::Home | KeyCode::Char('g') => self.scroll_top(),
                         KeyCode::End | KeyCode::Char('G') => self.scroll_bottom(),
                         KeyCode::Char('F') => self.toggle_follow_tail(),
+                        KeyCode::Char('R') => self.refresh_active_url(),
                         KeyCode::Up | KeyCode::Char('k') => self.scroll_up(),
                         KeyCode::Down | KeyCode::Char('j') => self.scroll_down(),
-
                         KeyCode::PageDown => self.next_workspace(),
                         KeyCode::PageUp => self.previous_workspace(),
                         KeyCode::Char('>') => self.adjust_active_ratio(0.05),
@@ -2407,7 +2522,7 @@ impl App {
         }
 
         // Cette étape est vitale pour rendre le terminal à l'utilisateur dans un état propre
-        execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show,)
+        execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show)
             .expect("Échec de la restauration de l'écran");
         disable_raw_mode().expect("Échec de la désactivation du mode brut");
 

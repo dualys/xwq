@@ -1,7 +1,6 @@
 use super::highlight::Span;
 use std::path::PathBuf;
 use std::time::SystemTime;
-
 #[derive(Debug)]
 pub struct Buffer {
     /// Le nom d'origine (ex: "README.md")
@@ -10,8 +9,10 @@ pub struct Buffer {
     /// Le chemin du fichier d'origine
     pub original_path: Option<PathBuf>,
 
+    /// L'URL d'origine si le buffer provient d'une requête HTTP
+    pub source_url: Option<String>,
+
     /// Le contenu découpé en lignes pour faciliter la pagination par crossterm.
-    /// (Beaucoup plus facile à manipuler qu'une seule énorme String)
     pub lines: Vec<String>,
     pub highlights: Option<Vec<Vec<Span>>>,
 
@@ -24,6 +25,7 @@ impl Default for Buffer {
         Self {
             original_name: String::new(),
             original_path: None,
+            source_url: None,
             lines: Vec::new(),
             highlights: None,
             last_modified: SystemTime::UNIX_EPOCH,
