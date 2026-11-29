@@ -702,7 +702,13 @@ impl App {
             ) {
                 view.scroll_offset = found.line;
                 let column = buffer.lines[found.line][..found.start].chars().count();
-                view.scroll_x = column.saturating_sub(10);
+                let (cols, _) = size().unwrap_or((80, 24));
+                let visible_width = (cols as usize).saturating_sub(10).max(1);
+                view.scroll_x = if column < visible_width {
+                    0
+                } else {
+                    column.saturating_sub(10)
+                };
                 search.selection = Some(found);
             } else {
                 search.selection = None;
@@ -1778,6 +1784,61 @@ impl App {
             .and_then(|m| m.modified())
             .map_err(|error| format!("Cannot read metadata for {}: {error}", file.display()))?;
         self.add_buffer(name, Some(file.to_path_buf()), content, modified)
+    }
+
+    pub fn add_url(&mut self, url: &str) -> Result<String, String> {
+        let response = reqwest::blocking::Client::builder()
+            .user_agent("xwq-pager/1.0")
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?
+            .get(url)
+            .send()
+            .map_err(|e| format!("Cannot fetch {url}: {e}"))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {} for {url}", status));
+        }
+
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let raw_text = response
+            .text()
+            .map_err(|e| format!("Cannot read {url} as UTF-8 text: {e}"))?;
+
+        if raw_text.contains('\0') {
+            return Err(format!("Cannot display {url}: contains NUL bytes"));
+        }
+
+        // Si la réponse est du JSON (ex: API Kōgnitara), on le formate proprement
+        let (content, virtual_ext) = if content_type.contains("json")
+            || raw_text.trim_start().starts_with('{')
+            || raw_text.trim_start().starts_with('[')
+        {
+            match serde_json::from_str::<serde_json::Value>(&raw_text) {
+                Ok(val) => (
+                    serde_json::to_string_pretty(&val).unwrap_or(raw_text),
+                    Some("json"),
+                ),
+                Err(_) => (raw_text, Some("json")),
+            }
+        } else {
+            let clean_path = url.split('?').next().unwrap_or(url);
+            let ext = Path::new(clean_path).extension().and_then(|e| e.to_str());
+            (raw_text, ext)
+        };
+
+        // Chemin virtuel uniquement pour déclencher le bon surlignage (Syntect / Tree-sitter)
+        // Note : refresh_buffers() ignore ce chemin car fs::metadata() renverra Err
+        let hint_path = virtual_ext.map(|ext| PathBuf::from(format!("remote.{ext}")));
+
+        self.add_buffer(url.to_string(), hint_path, content, SystemTime::UNIX_EPOCH)
     }
 
     pub fn open_directory(&mut self, directory: &Path) -> Result<(), String> {

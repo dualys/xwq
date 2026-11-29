@@ -17,8 +17,13 @@ use std::process::ExitCode;
 #[command(name = "xwq", version, about = "eXtreme Workflow Quiet")]
 pub struct Cli {
     #[arg(required = false, num_args = 1..)]
-    pub files: Vec<PathBuf>,
+    pub targets: Vec<String>,
 }
+
+fn is_url(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -37,17 +42,23 @@ fn run() -> Result<ExitCode, String> {
 
     app.add_stdin()?;
 
-    if cli.files.len() == 1 && cli.files[0].is_dir() {
+    if cli.targets.len() == 1 && !is_url(&cli.targets[0]) && PathBuf::from(&cli.targets[0]).is_dir()
+    {
         if !app.buffers.is_empty() {
             return Err("A directory cannot be combined with piped input".into());
         }
-        app.open_directory(&cli.files[0])?;
+        app.open_directory(&PathBuf::from(&cli.targets[0]))?;
     } else {
-        for path in &cli.files {
-            if path.is_dir() {
-                return Err("A directory must be the only path argument".into());
+        for target in &cli.targets {
+            if is_url(target) {
+                app.add_url(target)?;
+            } else {
+                let path = PathBuf::from(target);
+                if path.is_dir() {
+                    continue;
+                }
+                app.add_file(&path)?;
             }
-            app.add_file(path)?;
         }
     }
     Ok(app.make().run())
