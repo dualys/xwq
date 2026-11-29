@@ -156,6 +156,7 @@ pub struct App {
     last_clock: String,
     pub buffers: HashMap<String, Buffer>,
     is_searching: bool,
+    url_prompt: Option<String>,
     /// La liste de tes espaces de travail (1 à 9 max)
     pub workspaces: Vec<Workspace>,
     pub show_filenames: bool,
@@ -190,6 +191,7 @@ impl Default for App {
             ts.themes.insert("nord".to_string(), theme);
         }
         Self {
+            url_prompt: None,
             ps: SyntaxSet::load_defaults_newlines(),
             ts,
             last_clock: String::new(),
@@ -405,8 +407,9 @@ impl App {
             .get(self.active_workspace)
             .and_then(|w| Self::find_active_view(&w.root))
             .is_some_and(|v| v.follow_tail);
-
-        let mode = if self.directory_prompt.is_some() {
+        let mode = if self.url_prompt.is_some() {
+            "URL"
+        } else if self.directory_prompt.is_some() {
             "DIRECTORY"
         } else if self.file_search.is_some() {
             "FILES"
@@ -432,7 +435,6 @@ impl App {
             if is_following { "+FOLLOW" } else { "" }
         )
     }
-
     fn matching_directory_files(&self, query: &str) -> Vec<usize> {
         let query = query.to_lowercase();
         self.workspaces
@@ -1066,6 +1068,7 @@ impl App {
 
         // Lancement du rendu récursif depuis la racine du workspace actif
         self.draw_workspace(area, &mut stdout)?;
+
         if self.directory_prompt.is_some() {
             self.draw_directory_prompt(area, &mut stdout)?;
         } else if self.file_search.is_some() {
@@ -1120,6 +1123,8 @@ impl App {
         }
         let right = if let Some(notice) = &self.notice {
             notice.clone()
+        } else if self.url_prompt.is_some() {
+            String::new()
         } else if self.directory_prompt.is_some() {
             "Enter open · Esc cancel".to_string()
         } else if self.file_search.is_some() {
@@ -1145,7 +1150,9 @@ impl App {
         } else {
             "Alt+w Tab pane · / search · q quit".to_string()
         };
-        if let Some(path) = &self.directory_prompt {
+        if let Some(url) = &self.url_prompt {
+            status = format!(" {url}");
+        } else if let Some(path) = &self.directory_prompt {
             status = format!("Open directory: {path}");
         } else if let Some(file_search) = &self.file_search {
             status = format!("Find file: {}", file_search.query);
@@ -1163,8 +1170,13 @@ impl App {
         };
         let available_right = bar_width.saturating_sub(mode.len().min(bar_width) + 1);
         let right: String = right.chars().take(available_right).collect();
-        let left_width = bar_width.saturating_sub(right.chars().count() + 1);
+        let left_width = if right.is_empty() {
+            bar_width
+        } else {
+            bar_width.saturating_sub(right.chars().count() + 1)
+        };
         let left: String = status.chars().take(left_width).collect();
+
         queue!(
             stdout,
             crossterm::cursor::MoveTo(0, rows - 1),
@@ -1180,21 +1192,26 @@ impl App {
             }),
             Clear(ClearType::CurrentLine),
             Print(left),
-            crossterm::cursor::MoveTo(
-                bar_width.saturating_sub(right.chars().count()) as u16,
-                rows - 1
-            ),
-            SetForegroundColor(if valid_regex && self.notice.is_none() {
-                Color::Rgb {
-                    r: 153,
-                    g: 193,
-                    b: 241,
-                }
-            } else {
-                Color::Red
-            }),
-            Print(right),
         )?;
+        if !right.is_empty() {
+            queue!(
+                stdout,
+                crossterm::cursor::MoveTo(
+                    bar_width.saturating_sub(right.chars().count()) as u16,
+                    rows - 1
+                ),
+                SetForegroundColor(if valid_regex && self.notice.is_none() {
+                    Color::Rgb {
+                        r: 153,
+                        g: 193,
+                        b: 241,
+                    }
+                } else {
+                    Color::Red
+                }),
+                Print(right),
+            )?;
+        }
         if show_clock {
             queue!(
                 stdout,
@@ -2293,7 +2310,44 @@ impl App {
             {
                 needs_redraw = true;
                 self.notice = None;
-                if self.directory_prompt.is_some() {
+                if self.url_prompt.is_some() {
+                    match e.code {
+                        KeyCode::Esc => self.url_prompt = None,
+                        KeyCode::Enter => {
+                            let raw = self
+                                .url_prompt
+                                .as_ref()
+                                .expect("url prompt")
+                                .trim()
+                                .to_string();
+                            if raw.is_empty() {
+                                self.notice = Some("Enter a URL".into());
+                            } else {
+                                let url =
+                                    if raw.starts_with("http://") || raw.starts_with("https://") {
+                                        raw
+                                    } else {
+                                        format!("https://{raw}")
+                                    };
+                                match self.add_url(&url) {
+                                    Ok(_) => self.url_prompt = None,
+                                    Err(error) => self.notice = Some(error),
+                                }
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            self.url_prompt.as_mut().expect("url prompt").pop();
+                        }
+                        KeyCode::Char(c)
+                            if !e
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            self.url_prompt.as_mut().expect("url prompt").push(c);
+                        }
+                        _ => {}
+                    }
+                } else if self.directory_prompt.is_some() {
                     match e.code {
                         KeyCode::Esc => self.directory_prompt = None,
                         KeyCode::Enter => {
@@ -2473,6 +2527,10 @@ impl App {
                         KeyCode::Right if e.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_right();
                         }
+                        KeyCode::Char('u') if e.modifiers.is_empty() => {
+                            self.url_prompt = Some(String::new());
+                        }
+
                         KeyCode::Char('d') if e.modifiers.is_empty() => {
                             self.directory_prompt = Some(String::new());
                         }
