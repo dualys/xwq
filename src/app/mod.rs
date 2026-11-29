@@ -1008,9 +1008,9 @@ impl App {
                 b: 36
             }),
             SetForegroundColor(Color::Rgb {
-                r: 238,
-                g: 238,
-                b: 238
+                r: 153,
+                g: 193,
+                b: 241,
             }),
             Clear(ClearType::CurrentLine),
             Print(left),
