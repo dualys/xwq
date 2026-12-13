@@ -300,6 +300,60 @@ fn tree_sitter_highlights_supported_languages_and_preserves_utf8() {
 }
 
 #[test]
+fn data_formats_highlight_keys_values_and_utf8() {
+    let property = Color::Rgb {
+        r: 156,
+        g: 220,
+        b: 254,
+    };
+    let string = Color::Rgb {
+        r: 206,
+        g: 145,
+        b: 120,
+    };
+    let literal = Color::Rgb {
+        r: 181,
+        g: 206,
+        b: 168,
+    };
+    for (name, source) in [
+        (
+            "data.json",
+            r#"{"name": "café", "enabled": true, "count": 42}"#,
+        ),
+        ("data.yaml", "name: \"café\"\nenabled: true\ncount: 42"),
+        ("data.yml", "name: \"café\"\nenabled: true\ncount: 42"),
+        ("data.toml", "name = \"café\"\nenabled = true\ncount = 42"),
+    ] {
+        let lines: Vec<String> = source.lines().map(str::to_string).collect();
+        let spans = highlight::parse(Some(Path::new(name)), &lines)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spans.len(), lines.len(), "{name}");
+        for (token, expected) in [
+            ("name", property),
+            ("café", string),
+            ("true", literal),
+            ("42", literal),
+        ] {
+            let row = lines.iter().position(|line| line.contains(token)).unwrap();
+            let start = lines[row].find(token).unwrap();
+            let span = spans[row]
+                .iter()
+                .find(|span| span.range.contains(&start))
+                .unwrap();
+            assert_eq!(span.color, expected, "{name}: {token}");
+        }
+        for (line, spans) in lines.iter().zip(spans) {
+            for span in spans {
+                assert!(line.is_char_boundary(span.range.start), "{name}");
+                assert!(line.is_char_boundary(span.range.end), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
 fn code_search_overlay_retains_syntax_and_horizontal_utf8_slicing() {
     let mut app = App::default();
     app.add_workspaces();

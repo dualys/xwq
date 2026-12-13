@@ -16,6 +16,7 @@ const CAPTURES: &[&str] = &[
     "constructor",
     "number",
     "constant",
+    "boolean",
     "variable",
     "property",
     "operator",
@@ -141,7 +142,7 @@ fn color(index: usize) -> Color {
         "keyword" | "conditional" | "repeat" | "include" | "exception" => (197, 134, 192),
         "function" => (220, 220, 170),
         "type" | "constructor" => (78, 201, 176),
-        "number" | "constant" => (181, 206, 168),
+        "number" | "constant" | "boolean" => (181, 206, 168),
         "variable" | "property" => (156, 220, 254),
         "attribute" | "tag" => (86, 156, 214),
         _ => (212, 212, 212),
@@ -197,6 +198,21 @@ pub fn parse(path: Option<&Path>, lines: &[String]) -> Result<Option<Vec<Vec<Spa
         "make" => (
             tree_sitter_make::LANGUAGE.into(),
             tree_sitter_make::HIGHLIGHTS_QUERY.to_owned(),
+        ),
+        "json" => (
+            tree_sitter_json::LANGUAGE.into(),
+            format!(
+                "{}\n(pair key: (string) @property)",
+                tree_sitter_json::HIGHLIGHTS_QUERY
+            ),
+        ),
+        "yaml" | "yml" => (
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY.to_owned(),
+        ),
+        "toml" => (
+            tree_sitter_toml_ng::LANGUAGE.into(),
+            tree_sitter_toml_ng::HIGHLIGHTS_QUERY.to_owned(),
         ),
         "js" | "mjs" | "cjs" | "jsx" => (
             tree_sitter_javascript::LANGUAGE.into(),

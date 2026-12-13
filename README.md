@@ -6,8 +6,9 @@
 text files and piped output with syntax highlighting, regular-expression search
 and configurable split panes. A directory can be opened as a paged 2 × 2 grid.
 
-Rust, D, Python, C, C++, Bash/Shell, JavaScript, TypeScript and Makefiles use
-Tree-sitter with a VS Code Dark+-inspired palette. This includes JSX and TSX;
+Rust, D, Python, C, C++, Bash/Shell, JavaScript, TypeScript, JSON, YAML, TOML
+and Makefiles use Tree-sitter with a VS Code Dark+-inspired palette. This includes
+JSX, TSX, `.yaml` and `.yml`;
 `.h` files are treated as C. Makefile names include `Makefile`, `makefile`,
 `GNUmakefile`, `.mk` and `.mak` files. Other file types retain the existing Nord
 highlighting. Tree-sitter highlighting is computed when files are loaded or
