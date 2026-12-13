@@ -247,7 +247,7 @@ pub fn parse(path: Option<&Path>, lines: &[String]) -> Result<Option<Vec<Vec<Spa
     let source = lines.join("\n");
     let mut highlighter = Highlighter::new();
     let events = highlighter
-        .highlight(&config, source.as_bytes(), None, |_| None)
+        .highlight(&config, source.as_bytes(), None, None, |_| None)
         .map_err(|error| format!("Cannot highlight {extension}: {error}"))?;
     let mut result: Vec<Vec<Span>> = (0..lines.len()).map(|_| Vec::new()).collect();
     let mut stack = Vec::new();
