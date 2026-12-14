@@ -12,8 +12,9 @@ use crate::app::App;
 use chrono::Utc;
 use clap::Parser;
 use crossterm::terminal::size;
-use std::fs::{File, read_to_string};
+use std::fs::{File, metadata, read_to_string};
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -54,6 +55,7 @@ fn run() -> Result<ExitCode, String> {
         }
         app.open_directory(&PathBuf::from(&cli.targets[0]))?;
     } else {
+        let header = "-".repeat(size().expect("failed to get terminal size").0 as usize);
         for target in &cli.targets {
             if is_url(target) {
                 app.add_url(target)?;
@@ -64,17 +66,17 @@ fn run() -> Result<ExitCode, String> {
                 }
                 app.add_file(&path)?;
                 if cli.export {
-                    let (w, _) = size().expect("");
                     let f = read_to_string(path.as_path().to_path_buf()).expect("");
+                    let metadata = metadata(&path).expect("msg");
 
                     all.push_str(
                         format!(
-                            "{}\nfilename: {}\n\tlines: {}\n{}{f}\n{}",
-                            "=".repeat(w as usize),
+                            "\n{header}\nfilename: {}\n    lines: {}\n    created: {}\n    last modified: {}\n    Permissions: {}\n{header}\n{f}\n",
                             path.display(),
                             f.lines().count(),
-                            "-".repeat(w as usize),
-                            "=".repeat(w as usize),
+                            ago::ago_small(metadata.created().expect("msg").elapsed().expect("msg").as_secs()),
+                            ago::ago_small(metadata.modified().expect("msg").elapsed().expect("msg").as_secs()),
+                            metadata.permissions().mode(),
                         )
                         .as_str(),
                     );
@@ -85,9 +87,11 @@ fn run() -> Result<ExitCode, String> {
     if cli.export {
         let date = Utc::now();
         let filename = format!("xwq_{}.txt", date.timestamp());
-        let mut f = File::create(filename).expect("");
-        f.write_all(&all.as_bytes()).expect("");
-        f.sync_all().expect("");
+        let mut f = File::create(filename.as_str()).expect("");
+        f.write_all(&all.as_bytes())
+            .expect("failed to write to file");
+        f.sync_all().expect("failed to sync file");
+        eprintln!("Exported to {filename} successfully");
     }
     Ok(app.make().run())
 }

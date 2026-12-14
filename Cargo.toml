@@ -8,6 +8,7 @@ license = "AGPL-3.0-or-later"
 readme = "README.md"
 
 [dependencies]
+ago = "0.1.1"
 arboard = { version = "3.6.1", features = ["wayland-data-control"] }
 blake3 = "1.8.5"
 chrono = "0.4.44"
